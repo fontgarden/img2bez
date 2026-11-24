@@ -170,7 +170,8 @@ pub(crate) fn fit_contours(
             scale,
             accuracy * fit::CONSTRAINED_FIT_TOLERANCE_FACTOR,
             record,
-        );
+        )
+        .with_edge_softness(edge_softness);
         let mut p = fit::trace_contour_driven(
             c,
             accuracy,
