@@ -40,8 +40,11 @@
 //! The corner is accepted when the boundary before smoothing is within
 //! the distance that the raster can move a sharp corner of that turn
 //! (`oracle::corner_retreat`) plus the resolution of the boundary samples.
-//! A larger distance means the source has a drawn round there, and the
-//! corner stays on the smoothed boundary as before.
+//! A larger distance means the source has a drawn round there. The plan
+//! makes the same measurement on every corner candidate before it decides
+//! the structure ([`retain_sharp_corners`]), so a drawn round gets no
+//! corner split. A corner split that fails the measurement later, with
+//! the final sections, stays on the smoothed boundary.
 //!
 //! Fallbacks:
 //! * A section with less support outside the zone than the distance to
@@ -95,10 +98,16 @@ impl Rounding {
 
     /// Largest distance (px) between an accepted reconstructed corner of
     /// the given turn and the boundary before smoothing: the raster
-    /// retreat plus half the sample spacing (the boundary is a polyline
-    /// with vertices at that spacing).
+    /// retreat plus the resolution of the boundary samples. The boundary
+    /// is a polyline with vertices one sample spacing apart, so it is off
+    /// a vertex by up to half the spacing. It also cannot follow a wedge
+    /// that is narrower than the spacing, and a wedge that turns by `t`
+    /// has that width at `spacing / 2 * tan(t / 2)` from its vertex. The
+    /// wedge term is cut where `corner_retreat` is cut.
     fn corner_reach(&self, turn: f64) -> f64 {
-        corner_retreat(self.edge_sigma, turn) + 0.5 * SAMPLE_SPACING
+        let half = (turn.abs() / 2.0).min(std::f64::consts::FRAC_PI_2);
+        let wedge = half.tan().clamp(1.0, GAUSSIAN_SUPPORT_SIGMAS);
+        corner_retreat(self.edge_sigma, turn) + 0.5 * SAMPLE_SPACING * wedge
     }
 }
 
@@ -193,14 +202,15 @@ impl EndModel {
     /// runs `len` samples forward (or backward) to its far split; `None`
     /// when the section has too little support outside the zones.
     fn of_section(
-        plan: &ContourPlan,
+        boundary: &[(f64, f64)],
+        rounding: &Rounding,
         corner: usize,
         forward: bool,
         len: usize,
         far_is_corner: bool,
         is_line: bool,
     ) -> Option<Self> {
-        let lo = plan.rounding.raw_zone();
+        let lo = rounding.raw_zone();
         let hi = len.checked_sub(if far_is_corner { lo } else { 0 })?;
         // The support must be at least as long as the distance from its
         // first sample to the corner, or the extrapolation amplifies the
@@ -208,26 +218,37 @@ impl EndModel {
         if hi < 2 * lo {
             return None;
         }
-        let window = 2 * plan.rounding.smoothed_zone();
+        let window = 2 * rounding.smoothed_zone();
         Some(if is_line {
-            Self::fit(&plan.boundary, corner, forward, lo, hi, 1)
+            Self::fit(boundary, corner, forward, lo, hi, 1)
         } else if hi - lo >= window {
-            Self::fit(&plan.boundary, corner, forward, lo, lo + window, 2)
+            Self::fit(boundary, corner, forward, lo, lo + window, 2)
         } else {
-            Self::fit(&plan.boundary, corner, forward, lo, hi, 1)
+            Self::fit(boundary, corner, forward, lo, hi, 1)
         })
     }
 
-    /// `u` is where the model may meet the other section: before its
-    /// fitted samples, and not farther from them than they are long.
-    fn in_reach(&self, u: f64) -> bool {
-        u <= self.start && u >= self.start - self.support
+    /// `u` is past the far end of the reach of the model: farther before
+    /// its fitted samples than they are long.
+    fn beyond_reach(&self, u: f64) -> bool {
+        u < self.start - self.support
     }
+}
+
+/// Why two end models have no meeting point.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Miss {
+    /// The ends are parallel, or they meet farther away than the models
+    /// reach. A sharp corner that the raster rounded is not that far.
+    Beyond,
+    /// The iteration ended among the fitted samples or did not settle:
+    /// the corner split is not where the sections meet.
+    Unsettled,
 }
 
 /// Parameters `(u, v)` where the two models meet, by Newton iteration
 /// from the corner split.
-fn meet(a: &EndModel, b: &EndModel) -> Option<(f64, f64)> {
+fn meet(a: &EndModel, b: &EndModel) -> Result<(f64, f64), Miss> {
     let (mut u, mut v) = (0.0f64, 0.0f64);
     for _ in 0..12 {
         let r = b.eval(v) - a.eval(u);
@@ -235,20 +256,24 @@ fn meet(a: &EndModel, b: &EndModel) -> Option<(f64, f64)> {
         // a(u + du) = b(v + dv): du * da - dv * db = r.
         let det = db.cross(da);
         if det.abs() < 1e-9 * da.hypot() * db.hypot() {
-            return None;
+            return Err(Miss::Beyond);
         }
         let du = db.cross(r) / det;
         let dv = da.cross(r) / det;
         u += du;
         v += dv;
-        if !(a.in_reach(u) && b.in_reach(v)) {
-            return None;
+        if a.beyond_reach(u) || b.beyond_reach(v) {
+            return Err(Miss::Beyond);
+        }
+        // The models hold only before their fitted samples.
+        if !(u <= a.start && v <= b.start) {
+            return Err(Miss::Unsettled);
         }
         if du.abs() + dv.abs() < 1e-9 {
-            return Some((u, v));
+            return Ok((u, v));
         }
     }
-    None
+    Err(Miss::Unsettled)
 }
 
 /// Distance from `p` to the polyline through the boundary samples within
@@ -276,6 +301,144 @@ fn distance_to_boundary(
         best = best.min((p - (a + ab * t)).hypot());
     }
     best
+}
+
+/// The corner candidates that the boundary shows to be sharp corners or
+/// cannot measure. `candidates` are sample indices in ascending order.
+///
+/// Candidates closer to each other than the support of two edge kernels
+/// are one feature for the raster: it cannot resolve them. Each such
+/// group, and each single candidate, is measured with the end models of
+/// the two stretches of the boundary next to it, up to the neighboring
+/// groups:
+///
+/// * The models meet farther from the boundary than the raster can move
+///   a sharp corner of that turn, or they do not meet within their reach:
+///   a drawn round. The group gets no corner.
+/// * The models meet within that distance and turn by less than
+///   `corner_deg` there (the turn above which the caller counts a vertex
+///   as a corner): one smooth curve through the group. No corner.
+/// * The models meet within that distance with a larger turn: one sharp
+///   corner. The group keeps the candidate nearest to that point.
+/// * A stretch is too short for a model, or the iteration does not
+///   settle: the group cannot be measured, and all of its candidates stay.
+pub(super) fn retain_sharp_corners(
+    candidates: Vec<usize>,
+    boundary: &[(f64, f64)],
+    rounding: &Rounding,
+    corner_deg: f64,
+) -> Vec<usize> {
+    let n = boundary.len();
+    let m = candidates.len();
+    if m == 0 {
+        return candidates;
+    }
+    let debug = std::env::var("IMG2BEZ_DEBUG_CORNERS").is_ok();
+    let zone = rounding.smoothed_zone();
+    let kernel = (GAUSSIAN_SUPPORT_SIGMAS * rounding.edge_sigma
+        / SAMPLE_SPACING)
+        .ceil() as usize;
+    let span = |from: usize, to: usize| {
+        let d = (to + n - from) % n;
+        if d == 0 { n } else { d }
+    };
+    // Groups as (first, last) positions in `candidates`, cyclic: start
+    // after a gap that separates two groups.
+    let joined = |k: usize| {
+        m > 1 && span(candidates[k], candidates[(k + 1) % m]) < 2 * kernel
+    };
+    let Some(start) = (0..m).find(|&k| !joined((k + m - 1) % m)) else {
+        // Every candidate joins the next one around the whole contour:
+        // there is no stretch to measure from.
+        return candidates;
+    };
+    let mut groups: Vec<(usize, usize)> = Vec::new();
+    let mut first = start;
+    for step in 0..m {
+        let k = (start + step) % m;
+        if !joined(k) {
+            groups.push((first, k));
+            first = (k + 1) % m;
+        }
+    }
+    let mut keep = vec![true; m];
+    for (gi, &(first, last)) in groups.iter().enumerate() {
+        let (c_first, c_last) = (candidates[first], candidates[last]);
+        let before =
+            candidates[groups[(gi + groups.len() - 1) % groups.len()].1];
+        let after = candidates[groups[(gi + 1) % groups.len()].0];
+        let own = if first == last {
+            0
+        } else {
+            span(c_first, c_last)
+        };
+        let (back_len, ahead_len) = if groups.len() == 1 {
+            (n - own, n - own)
+        } else {
+            (span(before, c_first), span(c_last, after))
+        };
+        let back = EndModel::of_section(
+            boundary, rounding, c_first, false, back_len, true, false,
+        );
+        let ahead = EndModel::of_section(
+            boundary, rounding, c_last, true, ahead_len, true, false,
+        );
+        let (Some(a), Some(b)) = (&back, &ahead) else {
+            continue;
+        };
+        let members = (0..=(last + m - first) % m).map(|t| (first + t) % m);
+        let (u, v) = match meet(a, b) {
+            Ok(uv) => uv,
+            Err(Miss::Beyond) => {
+                if debug {
+                    eprintln!(
+                        "    corner-cand[{c_first}..{c_last}] ends do not \
+                         meet -> drawn round"
+                    );
+                }
+                members.for_each(|k| keep[k] = false);
+                continue;
+            }
+            Err(Miss::Unsettled) => continue,
+        };
+        let point = a.eval(u);
+        let (arriving, leaving) = (-a.deriv(u), b.deriv(v));
+        let turn = arriving.cross(leaving).atan2(arriving.dot(leaving));
+        let middle = (c_first + own / 2) % n;
+        let gap = distance_to_boundary(boundary, middle, zone + own, point);
+        let reach = rounding.corner_reach(turn.abs());
+        let smooth = turn.abs() < corner_deg.to_radians();
+        if gap > reach || smooth {
+            if debug {
+                eprintln!(
+                    "    corner-cand[{c_first}..{c_last}] turn={:.1}° \
+                     gap={gap:.2} reach={reach:.2} -> {}",
+                    turn.to_degrees(),
+                    if smooth {
+                        "smooth curve"
+                    } else {
+                        "drawn round"
+                    }
+                );
+            }
+            members.for_each(|k| keep[k] = false);
+        } else if first != last {
+            let distance = |k: usize| {
+                let (x, y) = boundary[candidates[k]];
+                (Point::new(x, y) - point).hypot()
+            };
+            let nearest = members
+                .clone()
+                .min_by(|&p, &q| distance(p).total_cmp(&distance(q)))
+                .unwrap_or(first);
+            members.for_each(|k| keep[k] = k == nearest);
+        }
+    }
+    candidates
+        .into_iter()
+        .zip(keep)
+        .filter_map(|(c, k)| k.then_some(c))
+        .collect()
 }
 
 /// Reconstruct every corner split in `splits`, the splits that the
@@ -308,7 +471,8 @@ pub(in crate::pipeline::vectorize) fn reconstruct_corners(
             let c = split.idx;
             let raw = Point::new(plan.boundary[c].0, plan.boundary[c].1);
             let back = EndModel::of_section(
-                plan,
+                &plan.boundary,
+                &plan.rounding,
                 c,
                 false,
                 section_len(prev),
@@ -316,7 +480,8 @@ pub(in crate::pipeline::vectorize) fn reconstruct_corners(
                 is_line[prev],
             );
             let ahead = EndModel::of_section(
-                plan,
+                &plan.boundary,
+                &plan.rounding,
                 c,
                 true,
                 section_len(si),
@@ -324,7 +489,7 @@ pub(in crate::pipeline::vectorize) fn reconstruct_corners(
                 is_line[si],
             );
             let met = match (&back, &ahead) {
-                (Some(a), Some(b)) => meet(a, b).map(|uv| (a, b, uv)),
+                (Some(a), Some(b)) => meet(a, b).ok().map(|uv| (a, b, uv)),
                 _ => None,
             };
             let fit = if let Some((a, b, (u, v))) = met {
@@ -382,4 +547,99 @@ pub(in crate::pipeline::vectorize) fn reconstruct_corners(
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SIDE: f64 = 200.0;
+
+    /// A square with corners of radius `r`, one sample per pixel, and the
+    /// sample index at the middle of every corner.
+    fn square(r: f64) -> (Vec<(f64, f64)>, Vec<usize>) {
+        let mut points = Vec::new();
+        let mut corners = Vec::new();
+        // Each side runs from the end of one corner to the start of the
+        // next; the corner follows it.
+        let dirs = [(1.0, 0.0), (0.0, 1.0), (-1.0, 0.0), (0.0, -1.0)];
+        let starts = [(0.0, 0.0), (SIDE, 0.0), (SIDE, SIDE), (0.0, SIDE)];
+        for k in 0..4 {
+            let (dx, dy) = dirs[k];
+            let (nx, ny) = dirs[(k + 1) % 4];
+            let (sx, sy) = starts[k];
+            let steps = (SIDE - 2.0 * r).round() as usize;
+            for i in 0..steps {
+                let t = r + i as f64;
+                points.push((sx + dx * t, sy + dy * t));
+            }
+            // The corner at the end of this side, with its center `r`
+            // from both sides.
+            let (ex, ey) = (sx + dx * SIDE, sy + dy * SIDE);
+            let (cx, cy) = (ex - dx * r + nx * r, ey - dy * r + ny * r);
+            let arc = (r * std::f64::consts::FRAC_PI_2).round() as usize;
+            corners.push(points.len() + arc / 2);
+            for i in 0..arc.max(1) {
+                let a =
+                    i as f64 / arc.max(1) as f64 * std::f64::consts::FRAC_PI_2;
+                points.push((
+                    cx + r * (dx * a.sin() - nx * a.cos()),
+                    cy + r * (dy * a.sin() - ny * a.cos()),
+                ));
+            }
+        }
+        (points, corners)
+    }
+
+    #[test]
+    fn zone_follows_both_filters() {
+        let exact = Rounding {
+            smooth_sigma: 1.2,
+            edge_sigma: 0.0,
+        };
+        assert_eq!((exact.raw_zone(), exact.smoothed_zone()), (1, 5));
+        let blurred = Rounding {
+            smooth_sigma: 1.2,
+            edge_sigma: 6.0,
+        };
+        assert_eq!((blurred.raw_zone(), blurred.smoothed_zone()), (19, 23));
+    }
+
+    #[test]
+    fn sharp_corners_stay_and_drawn_rounds_go() {
+        let rounding = Rounding {
+            smooth_sigma: 1.2,
+            edge_sigma: 0.5,
+        };
+        let (sharp, corners) = square(0.0);
+        assert_eq!(
+            retain_sharp_corners(corners.clone(), &sharp, &rounding, 12.0),
+            corners
+        );
+        let (round, middles) = square(20.0);
+        assert!(
+            retain_sharp_corners(middles, &round, &rounding, 12.0).is_empty()
+        );
+    }
+
+    #[test]
+    fn a_round_within_the_edge_softness_is_a_sharp_corner() {
+        // The raster moves a right-angle corner by 0.8 times the edge
+        // softness. A round of radius 6 px leaves a gap of 2.5 px at the
+        // corner: drawn at a softness of 0.5 px, raster rounding at 4 px.
+        let (round, middles) = square(6.0);
+        let soft = Rounding {
+            smooth_sigma: 1.2,
+            edge_sigma: 4.0,
+        };
+        assert_eq!(
+            retain_sharp_corners(middles.clone(), &round, &soft, 12.0),
+            middles
+        );
+        let crisp = Rounding {
+            smooth_sigma: 1.2,
+            edge_sigma: 0.5,
+        };
+        assert!(retain_sharp_corners(middles, &round, &crisp, 12.0).is_empty());
+    }
 }

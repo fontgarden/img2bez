@@ -38,6 +38,11 @@ const CORNER_WINDOW: usize = 3;
 /// when the stderr report marks it.
 const REPORT_INCREASE_PX: f64 = 0.5;
 
+/// Edge softness (px) of a boundary that marching squares reads from an
+/// exact field: the bilinear reading spreads an edge over one cell, and a
+/// box one cell wide has the standard deviation `1 / sqrt(12)`.
+pub(crate) const GRID_EDGE_SOFTNESS: f64 = 0.288_675_134_594_812_9;
+
 /// Distance (px) from a sharp corner of the source to the iso-contour of
 /// its raster, for a raster with edge softness `edge_sigma` (the standard
 /// deviation, px, of the Gaussian that the ink edges are spread with) and
@@ -768,5 +773,21 @@ mod tests {
         assert!((inc - 4.0).abs() < 0.1, "{inc}");
         let body = record(0, &ledger);
         assert!(body.contains("\"worst_pass\":\"third\""));
+    }
+
+    #[test]
+    fn corner_retreat_follows_the_blurred_wedge() {
+        let sigma = 2.0;
+        assert_eq!(corner_retreat(sigma, 0.0), 0.0);
+        assert_eq!(corner_retreat(0.0, 1.0), 0.0);
+        // A right angle: the exact distance is 0.77 sigma, the bound is
+        // sqrt(2 / pi) sigma = 0.80 sigma.
+        let right = corner_retreat(sigma, FRAC_PI_2);
+        assert!((right - 0.798 * sigma).abs() < 1e-3, "{right}");
+        // The sign of the turn does not matter.
+        assert_eq!(right, corner_retreat(sigma, -FRAC_PI_2));
+        // A hairpin is cut at the support of the kernel.
+        let hairpin = corner_retreat(sigma, std::f64::consts::PI);
+        assert_eq!(hairpin, GAUSSIAN_SUPPORT_SIGMAS * sigma);
     }
 }

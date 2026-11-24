@@ -544,12 +544,13 @@ pub(super) fn detect_corners(
         })
         .collect();
     // Non-max suppression: within each cluster of nearby candidates keep
-    // the sharpest vertex.
+    // the sharpest vertex. Two corners closer than the window that holds
+    // the turn of one corner cannot be told apart.
     candidates.sort_unstable();
     let mut keep: Vec<usize> = Vec::new();
     for &i in &candidates {
         if let Some(&last) = keep.last()
-            && (i + n - last) % n <= CORNER_WINDOW
+            && (i + n - last) % n <= half
         {
             if turns[i].abs() > turns[last].abs() {
                 *keep.last_mut().unwrap() = i;
@@ -562,7 +563,7 @@ pub(super) fn detect_corners(
     if keep.len() >= 2 {
         let first = keep[0];
         let last = *keep.last().unwrap();
-        if (first + n - last) % n <= CORNER_WINDOW {
+        if (first + n - last) % n <= half {
             if turns[first].abs() >= turns[last].abs() {
                 keep.pop();
             } else {
@@ -642,7 +643,7 @@ mod tests {
             false,
             false,
             Some(&raster),
-            0.0,
+            raster.edge_softness(&contours),
         ) else {
             panic!("triangle should produce a structure plan");
         };

@@ -702,4 +702,44 @@ mod tests {
             segs.len()
         );
     }
+
+    #[test]
+    fn polygon_corners_are_exact() {
+        // A triangle with a right angle, a 30 degree and a 60 degree
+        // corner, one boundary point per pixel. The smoothing rounds every
+        // corner of the fit target; the reconstruction puts the corners
+        // back on the vertices.
+        let vertices = [
+            Point::new(50.0, 50.0),
+            Point::new(450.0, 50.0),
+            Point::new(50.0, 50.0 + 400.0 * 30f64.to_radians().tan()),
+        ];
+        let mut points = Vec::new();
+        for k in 0..3 {
+            let (a, b) = (vertices[k], vertices[(k + 1) % 3]);
+            let steps = (b - a).hypot().round() as usize;
+            for i in 0..steps {
+                let p = a.lerp(b, i as f64 / steps as f64);
+                points.push((p.x, p.y));
+            }
+        }
+        let contour = SubpixelContour { points };
+        let path = trace_contour(&contour, 0.5, 1.0, 12.0, false, false, None);
+        let on_curve: Vec<Point> = path
+            .elements()
+            .iter()
+            .filter_map(|el| match *el {
+                PathEl::MoveTo(p) | PathEl::LineTo(p) => Some(p),
+                PathEl::CurveTo(_, _, p) => Some(p),
+                _ => None,
+            })
+            .collect();
+        for v in vertices {
+            let d = on_curve
+                .iter()
+                .map(|p| (*p - v).hypot())
+                .fold(f64::INFINITY, f64::min);
+            assert!(d < 0.02, "corner {v:?} is {d:.3} px from the outline");
+        }
+    }
 }

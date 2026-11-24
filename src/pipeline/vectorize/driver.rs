@@ -1633,4 +1633,55 @@ mod tests {
             .count();
         assert_eq!(sharp, 3);
     }
+
+    #[test]
+    fn corner_budget_follows_the_edge_softness() {
+        // The pass of the test above, on the corner with the 30 px round:
+        // the sharp corner is 12.4 px from the source there. A raster
+        // with an edge softness of 2 px moves a right-angle corner by
+        // 1.6 px, so the round is drawn and stays. With a softness of
+        // 16 px the raster moves the corner by 12.8 px, so the source can
+        // be a sharp corner and the pass is accepted.
+        let radii = [2.0, 2.0, 2.0, 30.0];
+        let before = rounded_square(radii);
+        let source: Vec<(f64, f64)> = before
+            .segs
+            .iter()
+            .flat_map(|seg| {
+                let c = kurbo::CubicBez::new(seg[0], seg[1], seg[2], seg[3]);
+                (0..64).map(move |i| {
+                    let p = kurbo::ParamCurve::eval(&c, i as f64 / 64.0);
+                    (p.x, p.y)
+                })
+            })
+            .collect();
+        let reverted = |edge_sigma: f64| {
+            let mut driver =
+                PassDriver::new(&source, 1.0, FIT_TOLERANCE, false)
+                    .with_edge_softness(edge_sigma);
+            driver.fitted(
+                "sharpen",
+                Acceptance::PerSegment,
+                rounded_square(radii),
+                |_| {
+                    let sharp = rounded_square([0.0; 4]);
+                    FittedContour {
+                        segs: sharp.segs.iter().step_by(2).copied().collect(),
+                        is_line: vec![true; 4],
+                        joint_kind: vec![SplitKind::Corner; 4],
+                    }
+                },
+            );
+            driver
+                .guard
+                .as_ref()
+                .unwrap()
+                .stats
+                .first()
+                .map_or(0, |s| s.reverted)
+        };
+        assert_eq!(reverted(0.0), 1);
+        assert_eq!(reverted(2.0), 1);
+        assert_eq!(reverted(16.0), 0);
+    }
 }

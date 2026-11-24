@@ -8,7 +8,9 @@ use crate::pipeline::vectorize::subpixel::SubpixelContour;
 use super::corners::{
     count_turn_spikes, detect_corners, detect_round_corner_brackets,
 };
-use super::reconstruct::{GAUSSIAN_SUPPORT_SIGMAS, Rounding};
+use super::reconstruct::{
+    GAUSSIAN_SUPPORT_SIGMAS, Rounding, retain_sharp_corners,
+};
 use super::runs::{detect_straight_runs, drop_arc_chain_runs};
 use super::{
     CURVATURE_SIGMA, ContourPlan, EXTREMUM_PROMINENCE,
@@ -80,6 +82,8 @@ pub(in crate::pipeline::vectorize) fn plan_contour(
         turn_sigma,
         corner_smear,
     );
+    let corners =
+        retain_sharp_corners(corners, &resampled, &rounding, corner_deg);
     // Soft photographic sources keep their tight ink rounds smooth: the
     // rounding is wear, not a designed vertex.
     let (brackets, rounds) = if soft_source {
