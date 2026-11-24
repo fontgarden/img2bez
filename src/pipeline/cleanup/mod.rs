@@ -146,7 +146,17 @@ pub fn process(paths: &[BezPath], config: &TraceOptions) -> Vec<BezPath> {
     // Last geometric pass: clamp handles the stages above pushed outside
     // their magic triangle (H/V snap and inflection anchoring rotate handle
     // directions).
-    result = constrain(&result, result.iter().map(even::cap_handles).collect());
+    // Endpoints move by at most one snap grid step between the fitted
+    // reference and this pass.
+    let pos_tol = f64::from(config.grid.max(config.structure_grid).max(1));
+    result = constrain(
+        &result,
+        result
+            .iter()
+            .zip(&reference)
+            .map(|(p, r)| even::cap_handles(p, r, pos_tol))
+            .collect(),
+    );
 
     if config.grid > 0 {
         result = constrain(

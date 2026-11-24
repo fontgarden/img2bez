@@ -287,7 +287,10 @@ pub fn trace_contour(
         None => fitted,
     };
     let fitted = harmonize(fitted);
-    let fitted = cap_handle_reach(fitted);
+    let fitted = cap_handle_reach(
+        fitted,
+        Some((&plan.smoothed, accuracy * CONSTRAINED_FIT_TOLERANCE_FACTOR)),
+    );
     contour_to_bezpath(&fitted)
 }
 
@@ -419,6 +422,37 @@ mod tests {
     use super::*;
     use crate::pipeline::vectorize::subpixel::SubpixelContour;
     use kurbo::{CubicBez, ParamCurve};
+
+    #[test]
+    fn handle_cap_keeps_source_confirmed_inflection() {
+        // Counter top of a light `a`: vertical start, an inflection, and an
+        // end tangent near the chord direction. The tangent rays meet ~5 px
+        // above the start, so the triangle clamp would flatten the curve.
+        let seg = [
+            Point::new(153.0, 93.0),
+            Point::new(153.0, 307.0),
+            Point::new(484.0, 262.0),
+            Point::new(602.0, 321.0),
+        ];
+        let contour = || FittedContour {
+            segs: vec![seg, crate::model::geom::line_seg(seg[3], seg[0])],
+            is_line: vec![false, true],
+            joint_kind: vec![SplitKind::ExtremumX, SplitKind::Corner],
+        };
+        let cubic = CubicBez::new(seg[0], seg[1], seg[2], seg[3]);
+        let mut ring: Vec<(f64, f64)> = (0..=200)
+            .map(|k| {
+                let p = cubic.eval(k as f64 / 200.0);
+                (p.x, p.y)
+            })
+            .collect();
+        // Close the ring well below the chord, as a bowl counter does.
+        ring.extend([(602.0, 0.0), (153.0, 0.0)]);
+        let kept = cap_handle_reach(contour(), Some((&ring, 1.8)));
+        assert_eq!(kept.segs[0], seg, "source-confirmed handle must stay");
+        let capped = cap_handle_reach(contour(), None);
+        assert!((capped.segs[0][1] - seg[0]).hypot() < 10.0);
+    }
 
     #[test]
     fn circle_fits_to_four_smooth_points() {
