@@ -5,6 +5,7 @@
 //! placement.
 
 pub(crate) mod cleanup;
+pub(crate) mod order;
 pub mod placement;
 pub(crate) mod preprocess;
 pub(crate) mod vectorize;

@@ -108,7 +108,9 @@ pub(in crate::pipeline::vectorize) fn plan_contour(
 
     // Stage 3 (continued): extrema + inflections inside curved pieces.
     let base = splits.clone();
-    let mut extra: Vec<Split> = Vec::new();
+    // Each candidate carries the strength that decides it against a
+    // conflicting one (see the standoff pass below).
+    let mut extra: Vec<(Split, f64)> = Vec::new();
     let pieces: Vec<(usize, usize)> = if base.is_empty() {
         // Whole contour: scan twice with a half-rotation so an extremum
         // at the contour origin is not lost in the scan margins; the
@@ -131,9 +133,35 @@ pub(in crate::pipeline::vectorize) fn plan_contour(
         {
             continue; // straight piece: no interior points
         }
-        extra.extend(find_extrema(&smoothed, &turns, start, len, n));
+        extra.extend(
+            find_extrema(&smoothed, &turns, start, len, n)
+                .into_iter()
+                .map(|s| {
+                    // An extremum at a tighter turn is the stronger one.
+                    let turn: f64 = (0..=2 * EXTREMUM_STANDOFF)
+                        .map(|k| {
+                            turns[(s.idx + n * 2 + k - EXTREMUM_STANDOFF) % n]
+                        })
+                        .sum();
+                    (s, turn.abs())
+                }),
+        );
         extra.extend(find_inflections(&turns, &smoothed, start, len, n));
     }
+    // Decide conflicts by strength, not by scan order: extrema (both axes
+    // alike) before inflections, the stronger first, ties by geometry.
+    let center = super::sample_center(&smoothed);
+    let rank = |s: &Split| u8::from(s.kind == SplitKind::Inflection);
+    extra.sort_by(|a, b| {
+        rank(&a.0).cmp(&rank(&b.0)).then_with(|| {
+            super::cmp_by_strength(
+                (b.1, smoothed[b.0.idx]),
+                (a.1, smoothed[a.0.idx]),
+                center,
+            )
+        })
+    });
+    let extra: Vec<Split> = extra.into_iter().map(|(s, _)| s).collect();
     // An extremum on a designed round marks the round as a corner split
     // would, so it keeps the corner standoff against other extrema.
     let in_round = |i: usize| {
@@ -395,10 +423,12 @@ fn find_extrema(
             if axis == 0 { p.0 } else { p.1 }
         };
         // Candidates: derivative sign flips, plateaus collapsed to their
-        // midpoint.
+        // midpoint. The scan covers both end splits (samples 0 and
+        // `len`) and keeps the same margin at each end, so a reversed
+        // contour scans the same samples.
         let mut prev_sign = 0.0f64;
         let mut prev_end = 0usize; // sample index ending the last nonzero diff
-        for k in 1..len {
+        for k in 1..=len {
             let d = coord(k) - coord(k - 1);
             let s = d.signum();
             if s == 0.0 {
@@ -407,7 +437,7 @@ fn find_extrema(
             if prev_sign != 0.0 && s != prev_sign {
                 let candidate = (prev_end + k - 1) / 2;
                 if candidate >= EXTREMUM_STANDOFF
-                    && candidate + EXTREMUM_STANDOFF < len
+                    && candidate + EXTREMUM_STANDOFF <= len
                 {
                     let v = coord(candidate);
                     let is_max = prev_sign > 0.0;
@@ -429,19 +459,18 @@ fn find_extrema(
                             true
                         };
                     if side_ok(&mut (0..candidate).rev())
-                        && side_ok(&mut ((candidate + 1)..len))
+                        && side_ok(&mut ((candidate + 1)..=len))
                     {
                         // Parabola-fit localization: robust on locally
                         // flat extremes, centered as a designer would.
                         let lo =
                             candidate.saturating_sub(EXTREMUM_REFINE_WINDOW);
-                        let hi =
-                            (candidate + EXTREMUM_REFINE_WINDOW).min(len - 1);
+                        let hi = (candidate + EXTREMUM_REFINE_WINDOW).min(len);
                         // Clamp clear of the piece ends: refinement must
                         // not push a real extremum into the standoff zone.
                         let lo_clear = lo.max(EXTREMUM_STANDOFF + 1);
                         let hi_clear =
-                            hi.min(len.saturating_sub(EXTREMUM_STANDOFF + 2));
+                            hi.min(len.saturating_sub(EXTREMUM_STANDOFF + 1));
                         let refined = parabola_vertex(&|q| coord(q), lo, hi)
                             .map(|s| {
                                 (s.round() as usize)
@@ -474,13 +503,13 @@ fn find_inflections(
     start: usize,
     len: usize,
     n: usize,
-) -> Vec<Split> {
+) -> Vec<(Split, f64)> {
     if len < 2 * INFLECTION_REACH {
         return Vec::new();
     }
     // Smoothed curvature (turn per sample) over the piece.
     let radius = (CURVATURE_SIGMA * 3.0).ceil() as i64;
-    let kappa: Vec<f64> = (0..len)
+    let kappa: Vec<f64> = (0..=len)
         .map(|k| {
             let mut s = 0.0;
             let mut wsum = 0.0;
@@ -503,9 +532,9 @@ fn find_inflections(
     let interior_lo = INFLECTION_BOUNDARY_MARGIN.min(len / 4);
     let interior_hi =
         len.saturating_sub(INFLECTION_BOUNDARY_MARGIN.min(len / 4));
-    let mut out = Vec::new();
+    let mut found: Vec<(usize, f64)> = Vec::new();
     let mut k = SPLIT_SNAP_SAMPLES;
-    while k + 1 + SPLIT_SNAP_SAMPLES < len {
+    while k + 1 + SPLIT_SNAP_SAMPLES <= len {
         if kappa[k] * kappa[k + 1] < 0.0 {
             let back_start =
                 k.saturating_sub(INFLECTION_REACH).max(interior_lo);
@@ -513,8 +542,7 @@ fn find_inflections(
                 && kappa[back_start..=k].iter().any(|&v| {
                     v.abs() >= threshold && v.signum() == kappa[k].signum()
                 });
-            let fwd_end =
-                (k + 1 + INFLECTION_REACH).min(len - 1).min(interior_hi);
+            let fwd_end = (k + 1 + INFLECTION_REACH).min(interior_hi);
             let reach_fwd = k < fwd_end
                 && kappa[k + 1..=fwd_end].iter().any(|&v| {
                     v.abs() >= threshold && v.signum() == kappa[k + 1].signum()
@@ -575,15 +603,38 @@ fn find_inflections(
                 );
             }
             if reach_back && reach_fwd && integrated {
-                out.push(Split {
-                    idx: (start + k) % n,
-                    kind: SplitKind::Inflection,
-                });
-                k += INFLECTION_REACH;
-                continue;
+                // The crossing lies between k and k + 1; the sample
+                // nearer the zero of the curvature takes it.
+                let at = if kappa[k + 1].abs() < kappa[k].abs() {
+                    k + 1
+                } else {
+                    k
+                };
+                found.push((at, net_back.abs().min(net_fwd.abs())));
             }
         }
         k += 1;
+    }
+    // Keep the strongest crossings at least INFLECTION_REACH apart, so the
+    // choice does not depend on the scan direction.
+    let center = super::sample_center(smoothed);
+    let pos = |at: usize| smoothed[(start + at) % n];
+    found.sort_by(|a, b| {
+        super::cmp_by_strength((b.1, pos(b.0)), (a.1, pos(a.0)), center)
+    });
+    let mut out: Vec<(Split, f64)> = Vec::new();
+    let mut taken: Vec<usize> = Vec::new();
+    for (at, strength) in found {
+        if taken.iter().all(|&t| at.abs_diff(t) > INFLECTION_REACH) {
+            taken.push(at);
+            out.push((
+                Split {
+                    idx: (start + at) % n,
+                    kind: SplitKind::Inflection,
+                },
+                strength,
+            ));
+        }
     }
     out
 }
