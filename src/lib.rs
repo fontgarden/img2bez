@@ -48,7 +48,10 @@
 //! `IMG2BEZ_DEBUG_JOINT` / `IMG2BEZ_DEBUG_JOINT_EXTREMA` (joint masters),
 //! `IMG2BEZ_DEBUG_ORACLE=1` (distance to the raw source boundary after
 //! every geometry pass; also a `source_oracle` JSONL record per contour
-//! when `IMG2BEZ_LOG_DECISIONS` is set),
+//! when `IMG2BEZ_LOG_DECISIONS` is set, and a `source_guard` record of
+//! the edits that the pass driver reverted),
+//! `IMG2BEZ_DEBUG_NO_GUARD=1` (accept every pass result without the
+//! source-deviation check of the pass driver),
 //! `IMG2BEZ_PHOTO_FAIR_DEV` (photo fairing-threshold override).
 //!
 //! Two logging variables cause **file writes** when set:
@@ -260,7 +263,10 @@ pub fn trace_sdf(
     let contours = pipeline::vectorize::subpixel::extract_iso_contours_fn(
         vw, vh, &sample, min_area,
     );
-    let (curves, drivers) = pipeline::vectorize::fit_contours(
+    // The fit passes run through their pass drivers. The cleanup passes
+    // of a signed field run without drivers: `cleanup_max_deviation` is
+    // the cleanup budget of this entry point (tests/field_cleanup.rs).
+    let (curves, _drivers) = pipeline::vectorize::fit_contours(
         &contours, vh as u32, opts, None, false,
     );
     let mut outline = pipeline::preprocess::finish_trace(
@@ -268,7 +274,7 @@ pub fn trace_sdf(
         (vw as u32, vh as u32),
         opts,
         t_start,
-        drivers,
+        None,
     )?;
     outline.normalize_starts(opts.rtl_start);
     Ok(outline)

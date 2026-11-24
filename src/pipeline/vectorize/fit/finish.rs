@@ -276,13 +276,11 @@ const HANDLE_REACH_MAX: f64 = 0.9;
 /// traced boundary itself inflects inside one segment (an S-shaped bowl
 /// edge that ends at a corner), the tangent rays can still meet ahead of
 /// both nodes, close to one of them, and the clamp then collapses that
-/// handle and flattens the curve. With `source` (the boundary samples
-/// the contour was fitted to) and `tol` (the section-fit tolerance), the
-/// triangle clamp is skipped when it moves the segment off the source by
-/// more than `tol` while the unclamped segment stays within `tol`.
+/// handle and flattens the curve. This pass does not test for that case:
+/// the pass driver reverts the clamp of a segment that it moves off the
+/// source boundary (see `super::super::driver`).
 pub(in crate::pipeline::vectorize) fn cap_handle_reach(
     mut contour: FittedContour,
-    source: Option<(&[(f64, f64)], f64)>,
 ) -> FittedContour {
     for (i, seg) in contour.segs.iter_mut().enumerate() {
         if contour.is_line[i] {
@@ -306,20 +304,11 @@ pub(in crate::pipeline::vectorize) fn cap_handle_reach(
                 h2 * (1.0 / l2),
             )
         {
-            let mut clamped = *seg;
             if l1 > t {
-                clamped[1] = seg[0] + h1 * (t / l1);
+                seg[1] = seg[0] + h1 * (t / l1);
             }
             if l2 > s {
-                clamped[2] = seg[3] + h2 * (s / l2);
-            }
-            let keep_unclamped = clamped != *seg
-                && source.is_some_and(|(ring, tol)| {
-                    source_deviation(&clamped, ring) > tol
-                        && source_deviation(seg, ring) <= tol
-                });
-            if !keep_unclamped {
-                *seg = clamped;
+                seg[2] = seg[3] + h2 * (s / l2);
             }
         }
         // No crossing: signed reach of both handles along the chord.
@@ -333,37 +322,6 @@ pub(in crate::pipeline::vectorize) fn cap_handle_reach(
         }
     }
     contour
-}
-
-/// Maximum distance from interior points of a cubic to the nearest
-/// edge of a closed sample ring.
-fn source_deviation(seg: &[Point; 4], ring: &[(f64, f64)]) -> f64 {
-    let n = ring.len();
-    if n < 2 {
-        return 0.0;
-    }
-    let cubic = kurbo::CubicBez::new(seg[0], seg[1], seg[2], seg[3]);
-    let chord = (seg[3] - seg[0]).hypot();
-    let steps = ((chord / 2.0) as usize).clamp(8, 64);
-    let mut worst = 0.0f64;
-    for k in 1..steps {
-        let p = kurbo::ParamCurve::eval(&cubic, k as f64 / steps as f64);
-        let mut best = f64::INFINITY;
-        for j in 0..n {
-            let a = Point::new(ring[j].0, ring[j].1);
-            let (bx, by) = ring[(j + 1) % n];
-            let ab = Point::new(bx, by) - a;
-            let len2 = ab.hypot2();
-            let t = if len2 > 1e-18 {
-                ((p - a).dot(ab) / len2).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            best = best.min((p - (a + ab * t)).hypot2());
-        }
-        worst = worst.max(best.sqrt());
-    }
-    worst
 }
 
 // ── Stage 5b: G1 alignment and G2 harmonization ──────────────────────

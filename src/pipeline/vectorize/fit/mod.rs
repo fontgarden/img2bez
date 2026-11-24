@@ -9,7 +9,7 @@
 
 use kurbo::{BezPath, PathEl, Point, Vec2};
 
-use super::driver::PassDriver;
+use super::driver::{Acceptance, PassDriver};
 use super::subpixel::SubpixelContour;
 
 mod corners;
@@ -232,6 +232,7 @@ pub(super) struct Split {
 }
 
 /// One contour's worth of fitted segments plus per-joint metadata.
+#[derive(Clone)]
 pub(super) struct FittedContour {
     /// Cubic segments; lines are degenerate cubics with handles at 1/3
     /// and 2/3 of the chord, and `is_line[i]` remembers which is which.
@@ -314,8 +315,12 @@ pub(super) fn trace_contour_driven(
         accuracy,
     );
     driver.enter("fit_sections", &fitted);
-    let fitted =
-        driver.fitted("merge_collinear_lines", fitted, merge_collinear_lines);
+    let fitted = driver.fitted(
+        "merge_collinear_lines",
+        Acceptance::PerSegment,
+        fitted,
+        merge_collinear_lines,
+    );
     let round_points: Vec<Point> = plan
         .rounds
         .iter()
@@ -324,28 +329,42 @@ pub(super) fn trace_contour_driven(
             Point::new(x, y)
         })
         .collect();
-    let fitted = driver.fitted("collapse_corner_slivers", fitted, |c| {
-        collapse_corner_slivers(c, &round_points)
-    });
-    let fitted =
-        driver.fitted("collapse_micro_lines", fitted, collapse_micro_lines);
+    let fitted = driver.fitted(
+        "collapse_corner_slivers",
+        Acceptance::PerSegment,
+        fitted,
+        |c| collapse_corner_slivers(c, &round_points),
+    );
+    let fitted = driver.fitted(
+        "collapse_micro_lines",
+        Acceptance::PerSegment,
+        fitted,
+        collapse_micro_lines,
+    );
     let fitted = driver.fitted(
         "tame_short_cubic_handles",
+        Acceptance::PerSegment,
         fitted,
         tame_short_cubic_handles,
     );
-    let fitted = driver.fitted("smooth_joins", fitted, smooth_joins);
+    let fitted = driver.fitted(
+        "smooth_joins",
+        Acceptance::PerJoint,
+        fitted,
+        smooth_joins,
+    );
     let fitted = match raster {
         Some(rt) => super::refine::refine_contour(fitted, rt, driver),
         None => fitted,
     };
-    let fitted = driver.fitted("harmonize", fitted, harmonize);
-    let fitted = driver.fitted("cap_handle_reach", fitted, |c| {
-        cap_handle_reach(
-            c,
-            Some((&plan.smoothed, accuracy * CONSTRAINED_FIT_TOLERANCE_FACTOR)),
-        )
-    });
+    let fitted =
+        driver.fitted("harmonize", Acceptance::PerJoint, fitted, harmonize);
+    let fitted = driver.fitted(
+        "cap_handle_reach",
+        Acceptance::PerSegment,
+        fitted,
+        cap_handle_reach,
+    );
     contour_to_bezpath(&fitted)
 }
 
@@ -491,10 +510,22 @@ mod tests {
             Point::new(484.0, 262.0),
             Point::new(602.0, 321.0),
         ];
+        // The contour closes well below the chord, as a bowl counter does.
+        let (b1, b2) = (Point::new(602.0, 0.0), Point::new(153.0, 0.0));
         let contour = || FittedContour {
-            segs: vec![seg, crate::model::geom::line_seg(seg[3], seg[0])],
-            is_line: vec![false, true],
-            joint_kind: vec![SplitKind::ExtremumX, SplitKind::Corner],
+            segs: vec![
+                seg,
+                crate::model::geom::line_seg(seg[3], b1),
+                crate::model::geom::line_seg(b1, b2),
+                crate::model::geom::line_seg(b2, seg[0]),
+            ],
+            is_line: vec![false, true, true, true],
+            joint_kind: vec![
+                SplitKind::ExtremumX,
+                SplitKind::Corner,
+                SplitKind::Corner,
+                SplitKind::Corner,
+            ],
         };
         let cubic = CubicBez::new(seg[0], seg[1], seg[2], seg[3]);
         let mut ring: Vec<(f64, f64)> = (0..=200)
@@ -503,11 +534,18 @@ mod tests {
                 (p.x, p.y)
             })
             .collect();
-        // Close the ring well below the chord, as a bowl counter does.
-        ring.extend([(602.0, 0.0), (153.0, 0.0)]);
-        let kept = cap_handle_reach(contour(), Some((&ring, 1.8)));
+        ring.extend([(b1.x, b1.y), (b2.x, b2.y)]);
+        // Through the driver, with the ring as the source boundary, the
+        // clamp is reverted: it moves the curve off the source.
+        let mut driver = PassDriver::new(&ring, 1.0, 1.0, false);
+        let kept = driver.fitted(
+            "cap_handle_reach",
+            Acceptance::PerSegment,
+            contour(),
+            cap_handle_reach,
+        );
         assert_eq!(kept.segs[0], seg, "source-confirmed handle must stay");
-        let capped = cap_handle_reach(contour(), None);
+        let capped = cap_handle_reach(contour());
         assert!((capped.segs[0][1] - seg[0]).hypot() < 10.0);
     }
 

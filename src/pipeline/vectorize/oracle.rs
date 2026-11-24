@@ -25,7 +25,7 @@ use kurbo::{BezPath, PathSeg, Point};
 use super::fit::{FittedContour, SplitKind};
 
 /// Maximum spacing (px) of the sample points on both curves.
-const SAMPLE_STEP: f64 = 0.25;
+pub(super) const SAMPLE_STEP: f64 = 0.25;
 
 /// Side (px) of a [`SegmentGrid`] cell.
 const CELL_SIZE: f64 = 2.0;
@@ -49,8 +49,8 @@ pub(crate) fn enabled() -> bool {
 }
 
 /// Line pieces bucketed in a uniform grid for nearest-distance queries.
-struct SegmentGrid {
-    pieces: Vec<[Point; 2]>,
+pub(super) struct SegmentGrid {
+    pub(super) pieces: Vec<[Point; 2]>,
     x0: f64,
     y0: f64,
     nx: usize,
@@ -62,7 +62,7 @@ struct SegmentGrid {
 }
 
 impl SegmentGrid {
-    fn new(pieces: Vec<[Point; 2]>) -> Self {
+    pub(super) fn new(pieces: Vec<[Point; 2]>) -> Self {
         let mut x0 = f64::INFINITY;
         let mut y0 = f64::INFINITY;
         let mut x1 = f64::NEG_INFINITY;
@@ -136,15 +136,22 @@ impl SegmentGrid {
     }
 
     /// Distance from `p` to the nearest piece; infinity when empty.
-    fn nearest(&self, p: Point) -> f64 {
+    pub(super) fn nearest(&self, p: Point) -> f64 {
+        self.nearest_indexed(p).0
+    }
+
+    /// Distance from `p` to the nearest piece and the index of that piece;
+    /// infinity when empty.
+    pub(super) fn nearest_indexed(&self, p: Point) -> (f64, usize) {
         if self.pieces.is_empty() {
-            return f64::INFINITY;
+            return (f64::INFINITY, 0);
         }
         let (cx, cy) = self.cell_of(p);
         let (nx, ny) = (self.nx as isize, self.ny as isize);
         // Rings beyond this radius hold no cells of the grid.
         let max_ring = cx.max(nx - 1 - cx).max(cy).max(ny - 1 - cy).max(0);
         let mut best2 = f64::INFINITY;
+        let mut best = 0usize;
         for r in 0..=max_ring {
             for gy in (cy - r).max(0)..=(cy + r).min(ny - 1) {
                 let edge_row = gy == cy - r || gy == cy + r;
@@ -154,7 +161,11 @@ impl SegmentGrid {
                     for &i in &self.items[self.offsets[c]..self.offsets[c + 1]]
                     {
                         let [a, b] = self.pieces[i as usize];
-                        best2 = best2.min(point_segment_dist2(p, a, b));
+                        let d2 = point_segment_dist2(p, a, b);
+                        if d2 < best2 {
+                            best2 = d2;
+                            best = i as usize;
+                        }
                     }
                     // Interior rows of the ring visit only its two ends.
                     gx = if edge_row || gx >= cx + r {
@@ -171,7 +182,7 @@ impl SegmentGrid {
                 break;
             }
         }
-        best2.sqrt()
+        (best2.sqrt(), best)
     }
 }
 
@@ -187,7 +198,7 @@ fn point_segment_dist2(p: Point, a: Point, b: Point) -> f64 {
 }
 
 /// Split each piece so no piece is longer than [`SAMPLE_STEP`].
-fn densify(pieces: &[[Point; 2]]) -> Vec<[Point; 2]> {
+pub(super) fn densify(pieces: &[[Point; 2]]) -> Vec<[Point; 2]> {
     let mut out = Vec::with_capacity(pieces.len());
     for &[a, b] in pieces {
         let k = ((b - a).hypot() / SAMPLE_STEP).ceil().max(1.0) as usize;
@@ -213,7 +224,7 @@ fn ring_pieces(points: &[Point]) -> Vec<[Point; 2]> {
 
 /// Line pieces of a cubic, sampled finely enough that the polyline stays
 /// within a small fraction of [`SAMPLE_STEP`] of the curve.
-fn cubic_pieces(seg: &[Point; 4], out: &mut Vec<[Point; 2]>) {
+pub(super) fn cubic_pieces(seg: &[Point; 4], out: &mut Vec<[Point; 2]>) {
     let hull = (seg[1] - seg[0]).hypot()
         + (seg[2] - seg[1]).hypot()
         + (seg[3] - seg[2]).hypot();
@@ -278,10 +289,14 @@ fn directed(samples: &[[Point; 2]], grid: &SegmentGrid) -> Directed {
 /// The raw source boundary of one contour, indexed for distance queries.
 /// Built once per contour; every query reuses it.
 pub(crate) struct SourceOracle {
-    grid: SegmentGrid,
+    /// The pieces of the source ring: piece `i` joins ring points `i` and
+    /// `i + 1`.
+    pub(super) grid: SegmentGrid,
     /// The source boundary densified to [`SAMPLE_STEP`]: the sample set
     /// of the reverse direction.
-    samples: Vec<[Point; 2]>,
+    pub(super) samples: Vec<[Point; 2]>,
+    /// The ring piece that each sample is a part of.
+    pub(super) sample_piece: Vec<u32>,
 }
 
 impl SourceOracle {
@@ -290,10 +305,18 @@ impl SourceOracle {
         let pts: Vec<Point> =
             points.iter().map(|&(x, y)| Point::new(x, y)).collect();
         let pieces = ring_pieces(&pts);
-        let samples = densify(&pieces);
+        let mut samples = Vec::with_capacity(pieces.len());
+        let mut sample_piece = Vec::with_capacity(pieces.len());
+        for (i, piece) in pieces.iter().enumerate() {
+            let before = samples.len();
+            samples.extend(densify(std::slice::from_ref(piece)));
+            sample_piece.resize(samples.len(), i as u32);
+            debug_assert!(samples.len() > before);
+        }
         Self {
             grid: SegmentGrid::new(pieces),
             samples,
+            sample_piece,
         }
     }
 

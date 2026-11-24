@@ -154,7 +154,12 @@ pub(crate) fn fit_contours(
     let transform = Affine::scale(scale);
 
     let trace = |c: &subpixel::SubpixelContour| {
-        let mut driver = driver::PassDriver::new(&c.points, scale, record);
+        let mut driver = driver::PassDriver::new(
+            &c.points,
+            scale,
+            accuracy * fit::CONSTRAINED_FIT_TOLERANCE_FACTOR,
+            record,
+        );
         let mut p = fit::trace_contour_driven(
             c,
             accuracy,

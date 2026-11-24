@@ -34,30 +34,13 @@ const SAMPLES: usize = 24;
 /// (reach ≤ `HANDLE_REACH_MAX`). Only lengths shrink, so smoothness survives.
 ///
 /// Must be the LAST geometric pass: snap/inflection rotate handle directions
-/// and can push a legal handle outside its new triangle. No deviation budget
-/// — a handle outside the triangle is a bulge or cusp by construction.
+/// and can push a legal handle outside its new triangle.
 ///
-/// The pass removes violations that cleanup introduced. A violation that
-/// is already present in `reference` (the fitted outline before cleanup,
-/// a cubic with endpoints within `pos_tol` of this one) is kept: the
-/// fitter keeps a handle past the triangle only where the traced boundary
-/// inflects inside the segment and the clamped curve would leave it.
-pub fn cap_handles(
-    path: &BezPath,
-    reference: &BezPath,
-    pos_tol: f64,
-) -> BezPath {
-    // Reference cubics whose start / end handle passes the triangle.
-    let fitted_violations: Vec<(Point, Point, bool, bool)> = reference
-        .segments()
-        .filter_map(|seg| match seg {
-            kurbo::PathSeg::Cubic(c) => {
-                let (v1, v2) = triangle_violations(c.p0, c.p1, c.p2, c.p3);
-                (v1 || v2).then_some((c.p0, c.p3, v1, v2))
-            }
-            _ => None,
-        })
-        .collect();
+/// Where the traced boundary inflects inside one segment, a handle past
+/// the triangle is correct and the clamped curve leaves the boundary.
+/// This pass does not test for that case: the pass driver reverts the
+/// clamp of a segment that it moves off the source boundary.
+pub fn cap_handles(path: &BezPath) -> BezPath {
     let mut out = BezPath::new();
     let mut cur = Point::ZERO;
     for el in path.elements() {
@@ -74,17 +57,10 @@ pub fn cap_handles(
                         p,
                         h2 / l2,
                     ) {
-                        let (keep1, keep2) = fitted_violations
-                            .iter()
-                            .find(|(a, b, _, _)| {
-                                (*a - cur).hypot() <= pos_tol
-                                    && (*b - p).hypot() <= pos_tol
-                            })
-                            .map_or((false, false), |&(_, _, v1, v2)| (v1, v2));
-                        if l1 > t && !keep1 {
+                        if l1 > t {
                             h1 *= t / l1;
                         }
-                        if l2 > s && !keep2 {
+                        if l2 > s {
                             h2 *= s / l2;
                         }
                     }
@@ -109,25 +85,6 @@ pub fn cap_handles(
         }
     }
     out
-}
-
-/// Whether the start and end handles of a cubic reach past the
-/// intersection of the tangent rays (the magic triangle).
-fn triangle_violations(
-    a: Point,
-    c1: Point,
-    c2: Point,
-    b: Point,
-) -> (bool, bool) {
-    let (h1, h2) = (c1 - a, c2 - b);
-    let (l1, l2) = (h1.hypot(), h2.hypot());
-    if l1 <= 1e-9 || l2 <= 1e-9 {
-        return (false, false);
-    }
-    match crate::model::geom::handle_triangle(a, h1 / l1, b, h2 / l2) {
-        Some((t, s)) => (l1 > t, l2 > s),
-        None => (false, false),
-    }
 }
 
 /// Even out lopsided handle lengths across every cubic in the path.
@@ -322,16 +279,10 @@ mod tests {
     }
 
     #[test]
-    fn cap_keeps_triangle_violation_from_fitted_reference() {
+    fn cap_clamps_a_handle_past_the_triangle() {
         let mut fitted = BezPath::new();
         inflected_bowl_edge(&mut fitted, 214.0);
-        // The fitter kept the long handle: cleanup must not collapse it.
-        let kept = cap_handles(&fitted, &fitted, 2.0);
-        assert!((first_handle(&kept) - 214.0).abs() < 1e-9);
-        // A violation that cleanup introduced is still clamped.
-        let mut legal = BezPath::new();
-        inflected_bowl_edge(&mut legal, 3.0);
-        let capped = cap_handles(&fitted, &legal, 2.0);
+        let capped = cap_handles(&fitted);
         assert!(first_handle(&capped) < 10.0, "{}", first_handle(&capped));
     }
 }

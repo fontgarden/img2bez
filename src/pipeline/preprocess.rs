@@ -289,6 +289,9 @@ pub(crate) fn finish_trace(
     } else {
         cleanup::process(&curves, config, drivers.as_deref_mut())
     };
+    if let Some(drivers) = &drivers {
+        vectorize::driver::emit_guard(drivers);
+    }
     let ledgers: Vec<vectorize::oracle::ContourLedger> = drivers
         .into_iter()
         .flatten()
