@@ -10,9 +10,9 @@ use crate::model::geom::line_seg;
 use super::fallback::fit_open_samples;
 use super::{
     CONSTRAINED_FIT_TOLERANCE_FACTOR, CORNER_AXIS_SNAP_DEG,
-    FREE_DIR_AXIS_SNAP_DEG, FittedContour, SHORT_STRAIGHT_MAX_DEVIATION,
-    SHORT_STRAIGHT_MAX_SAMPLES, SPLIT_SNAP_SAMPLES, Split, SplitKind,
-    chord_deviation_pts,
+    CORNER_SLIVER_MAX_REACH, FREE_DIR_AXIS_SNAP_DEG, FittedContour,
+    SHORT_STRAIGHT_MAX_DEVIATION, SHORT_STRAIGHT_MAX_SAMPLES,
+    SPLIT_SNAP_SAMPLES, Split, SplitKind, chord_deviation_pts,
 };
 
 // ── Stage 4: section fitting ─────────────────────────────────────────
@@ -32,6 +32,8 @@ pub(super) fn fit_sections(
     let mut segs: Vec<[Point; 4]> = Vec::new();
     let mut is_line: Vec<bool> = Vec::new();
     let mut joint_kind: Vec<SplitKind> = Vec::new();
+    // Least-squares line of each line segment's interior, where it has one.
+    let mut axes: Vec<Option<(Point, Vec2)>> = Vec::new();
     for si in 0..ns {
         let a = splits[si];
         let b = splits[(si + 1) % ns];
@@ -56,6 +58,7 @@ pub(super) fn fit_sections(
             segs.push(line_seg(samples[0], samples[samples.len() - 1]));
             is_line.push(true);
             joint_kind.push(a.kind);
+            axes.push(interior_axis(&samples));
         } else {
             let start_tangent = constrained_end_tangent(&samples, a.kind, true);
             let end_tangent = constrained_end_tangent(&samples, b.kind, false);
@@ -108,11 +111,72 @@ pub(super) fn fit_sections(
                 }
             }
         }
+        axes.resize(segs.len(), None);
     }
+    place_line_corners(&mut segs, &is_line, &joint_kind, &axes);
     FittedContour {
         segs,
         is_line,
         joint_kind,
+    }
+}
+
+/// Least-squares line through the samples of a line section, without
+/// the SPLIT_SNAP_SAMPLES at each end, where smoothing rounds the corner
+/// and pulls the samples inside the ink. `None` when no interior is left.
+fn interior_axis(samples: &[Point]) -> Option<(Point, Vec2)> {
+    let m = samples.len();
+    if m < 2 * SPLIT_SNAP_SAMPLES + 2 {
+        return None;
+    }
+    let inner = &samples[SPLIT_SNAP_SAMPLES..m - SPLIT_SNAP_SAMPLES];
+    let k = inner.len() as f64;
+    let c = inner.iter().fold(Vec2::ZERO, |acc, p| acc + p.to_vec2()) / k;
+    let (mut sxx, mut sxy, mut syy) = (0.0, 0.0, 0.0);
+    for p in inner {
+        let d = p.to_vec2() - c;
+        sxx += d.x * d.x;
+        sxy += d.x * d.y;
+        syy += d.y * d.y;
+    }
+    // Principal direction of the 2x2 scatter matrix.
+    let angle = 0.5 * (2.0 * sxy).atan2(sxx - syy);
+    Some((c.to_point(), Vec2::new(angle.cos(), angle.sin())))
+}
+
+/// Place each corner between two line segments at the intersection of
+/// their interior lines. The corner sample itself sits inside the ink by
+/// the smoothing radius, and on which side of the true vertex it falls
+/// depends on the sample phase and the travel direction; the intersection
+/// depends on neither. The move is limited to CORNER_SLIVER_MAX_REACH, the
+/// reach that `collapse_corner_slivers` allows for the same reconstruction.
+fn place_line_corners(
+    segs: &mut [[Point; 4]],
+    is_line: &[bool],
+    joint_kind: &[SplitKind],
+    axes: &[Option<(Point, Vec2)>],
+) {
+    let n = segs.len();
+    if n < 3 {
+        return;
+    }
+    let corners: Vec<(usize, Point)> = (0..n)
+        .filter_map(|i| {
+            let p = (i + n - 1) % n;
+            if joint_kind[i] != SplitKind::Corner || !is_line[p] || !is_line[i]
+            {
+                return None;
+            }
+            let ((pa, da), (pb, db)) = (axes[p]?, axes[i]?);
+            let d = super::line_intersection(pa, pa + da, pb, pb + db)?;
+            ((d - segs[i][0]).hypot() <= CORNER_SLIVER_MAX_REACH)
+                .then_some((i, d))
+        })
+        .collect();
+    for (i, d) in corners {
+        let p = (i + n - 1) % n;
+        segs[p] = line_seg(segs[p][0], d);
+        segs[i] = line_seg(d, segs[i][3]);
     }
 }
 
