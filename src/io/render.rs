@@ -308,7 +308,7 @@ pub fn render_comparison(
             std::io::Error::new(std::io::ErrorKind::NotFound, e.to_string())
         })?
         .into_luma8();
-    let threshold = imageproc::contrast::otsu_level(&img);
+    let threshold = crate::io::bitmap::otsu_level(&img);
     let binary = imageproc::contrast::threshold(
         &img,
         threshold,

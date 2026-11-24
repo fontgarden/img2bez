@@ -414,6 +414,52 @@ impl Default for FontMetrics {
 }
 
 impl TraceOptions {
+    /// Check that every numeric option is in its valid range. Every trace
+    /// entry point calls this before it reads the image.
+    pub(crate) fn validate(&self) -> Result<(), crate::TraceError> {
+        let invalid = |field: &str, requirement: &str| {
+            Err(crate::TraceError::InvalidInput(format!(
+                "TraceOptions::{field} must be {requirement}"
+            )))
+        };
+        if !(self.em_height.is_finite() && self.em_height > 0.0) {
+            return invalid("em_height", "finite and greater than 0");
+        }
+        if !(self.fit_accuracy.is_finite() && self.fit_accuracy > 0.0) {
+            return invalid("fit_accuracy", "finite and greater than 0");
+        }
+        if !(self.pre_blur.is_finite()
+            && (0.0..=MAX_PRE_BLUR).contains(&self.pre_blur))
+        {
+            return invalid("pre_blur", "between 0 and 256");
+        }
+        let nonnegative = [
+            ("smoothing", self.smoothing),
+            ("min_contour_area", self.min_contour_area),
+            ("chamfer_size", self.chamfer_size),
+            ("chamfer_min_edge", self.chamfer_min_edge),
+            ("corner_threshold_deg", self.corner_threshold_deg),
+            ("smooth_keep_corner_deg", self.smooth_keep_corner_deg),
+        ];
+        for (field, value) in nonnegative {
+            if !(value.is_finite() && value >= 0.0) {
+                return invalid(field, "finite and not negative");
+            }
+        }
+        if self.grid < 0 {
+            return invalid("grid", "0 or greater");
+        }
+        if self.structure_grid < 0 {
+            return invalid("structure_grid", "0 or greater");
+        }
+        Ok(())
+    }
+}
+
+/// Largest accepted [`TraceOptions::pre_blur`] sigma, in pixels.
+const MAX_PRE_BLUR: f64 = 256.0;
+
+impl TraceOptions {
     /// Start from the defaults for a source-class [`Profile`] (sets the fit
     /// accuracy). Chain the `with_*` methods to override individual knobs.
     pub fn for_profile(profile: Profile) -> Self {

@@ -337,7 +337,11 @@ fn build_placement(
 fn parse_codepoints(args: &Value) -> Vec<char> {
     args.get("unicode")
         .and_then(Value::as_str)
-        .and_then(|h| u32::from_str_radix(h.trim(), 16).ok())
+        .and_then(|h| {
+            let hex =
+                h.trim().trim_start_matches("U+").trim_start_matches("u+");
+            u32::from_str_radix(hex, 16).ok()
+        })
         .and_then(char::from_u32)
         .into_iter()
         .collect()

@@ -98,11 +98,19 @@ pub fn open_or_create_font(
 }
 
 /// Convert a placed glyph to a `norad::Glyph`.
+///
+/// # Errors
+///
+/// [`TraceError::InvalidGlyphName`] if `name` is empty or contains control
+/// characters.
 pub fn to_glyph(
     name: &str,
     placed: &PlacedGlyph,
     codepoints: &[char],
 ) -> Result<Glyph, TraceError> {
+    if norad::Name::new(name).is_err() {
+        return Err(TraceError::InvalidGlyphName(name.to_string()));
+    }
     let mut glyph = Glyph::new(name);
     glyph.width = placed.advance_width;
 
@@ -144,6 +152,13 @@ pub(crate) fn to_contour(contour: &outline::Contour) -> Contour {
 /// re-serializes the rest of the font — a full `norad::Font::save` reformats
 /// every file in its own style (observed: 638-file diff in a live repo).
 ///
+/// When the glyph already exists, its anchors, guidelines, lib, and note
+/// are kept, and its codepoints are kept when `glyph` has none. Its
+/// contours, components, and advance are replaced.
+///
+/// The `.glif` is written to a temporary file and renamed into place before
+/// `contents.plist` changes, so a failed write leaves the UFO loadable.
+///
 /// # Errors
 ///
 /// [`TraceError::UfoWrite`] if the UFO has no readable
@@ -163,28 +178,56 @@ pub fn write_glyph_surgical(
             ))
         })?;
     let name = glyph.name().to_string();
-    let file_name = match contents.get(&name).and_then(|v| v.as_string()) {
-        Some(existing) => existing.to_string(),
-        None => {
-            let fname = glif_file_name(&name, &contents);
-            contents.insert(name, plist::Value::String(fname.clone()));
-            plist::to_file_xml(&contents_path, &contents).map_err(|e| {
-                TraceError::UfoWrite(format!(
-                    "write {}: {e}",
-                    contents_path.display()
-                ))
-            })?;
-            fname
-        }
+    let existing = contents
+        .get(&name)
+        .and_then(|v| v.as_string())
+        .map(str::to_string);
+    let file_name = match &existing {
+        Some(file_name) => file_name.clone(),
+        None => glif_file_name(&name, &contents),
     };
-    glyph
-        .save(glyphs_dir.join(&file_name))
-        .map_err(|e| TraceError::UfoWrite(format!("write {file_name}: {e}")))
+    let glif_path = glyphs_dir.join(&file_name);
+
+    let mut glyph = glyph.clone();
+    if existing.is_some() && glif_path.exists() {
+        let old = Glyph::load(&glif_path)?;
+        glyph.anchors = old.anchors;
+        glyph.guidelines = old.guidelines;
+        glyph.lib = old.lib;
+        glyph.note = old.note;
+        if glyph.codepoints.is_empty() {
+            glyph.codepoints = old.codepoints;
+        }
+    }
+
+    let write_error = |e: &dyn std::fmt::Display| {
+        TraceError::UfoWrite(format!("write {file_name}: {e}"))
+    };
+    let temporary_path = glyphs_dir.join(format!(".{file_name}.tmp"));
+    if let Err(e) = glyph.save(&temporary_path) {
+        let _ = std::fs::remove_file(&temporary_path);
+        return Err(write_error(&e));
+    }
+    if let Err(e) = std::fs::rename(&temporary_path, &glif_path) {
+        let _ = std::fs::remove_file(&temporary_path);
+        return Err(write_error(&e));
+    }
+    if existing.is_none() {
+        contents.insert(name, plist::Value::String(file_name.clone()));
+        plist::to_file_xml(&contents_path, &contents).map_err(|e| {
+            TraceError::UfoWrite(format!(
+                "write {}: {e}",
+                contents_path.display()
+            ))
+        })?;
+    }
+    Ok(())
 }
 
 /// UFO3-style glif file name: each ASCII uppercase letter gets a trailing
 /// underscore; unsafe characters become underscores. Uniqueness against the
-/// existing contents values is enforced with a numeric suffix. (Simplified
+/// existing contents values (compared without case) is enforced with a
+/// numeric suffix. (Simplified
 /// from the UFO spec's full user-name-to-file-name algorithm; sufficient for
 /// glyph names img2bez produces.)
 fn glif_file_name(name: &str, contents: &plist::Dictionary) -> String {
@@ -199,11 +242,16 @@ fn glif_file_name(name: &str, contents: &plist::Dictionary) -> String {
             stem.push('_');
         }
     }
-    let taken: std::collections::HashSet<&str> =
-        contents.values().filter_map(|v| v.as_string()).collect();
+    // File systems can be case-insensitive, so two names that differ only
+    // in case collide on disk.
+    let taken: std::collections::HashSet<String> = contents
+        .values()
+        .filter_map(|v| v.as_string())
+        .map(str::to_lowercase)
+        .collect();
     let mut candidate = format!("{stem}.glif");
     let mut n = 1;
-    while taken.contains(candidate.as_str()) {
+    while taken.contains(&candidate.to_lowercase()) {
         candidate = format!("{stem}.{n:03}.glif");
         n += 1;
     }
@@ -273,6 +321,97 @@ mod surgical_tests {
         assert_eq!(a.kind, Curve, "cubic now arrives at A");
         assert_eq!(b.kind, Line, "line now arrives at B");
         assert!(b.smooth, "smooth stays with its point");
+    }
+
+    fn saved_font(glyphs: &[Glyph]) -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let ufo = dir.path().join("T.ufo");
+        let mut font = norad::Font::new();
+        for glyph in glyphs {
+            font.default_layer_mut().insert_glyph(glyph.clone());
+        }
+        font.save(&ufo).unwrap();
+        (dir, ufo)
+    }
+
+    #[test]
+    fn replacing_a_glyph_keeps_its_metadata() {
+        let mut old = Glyph::new("B");
+        old.codepoints.insert('B');
+        old.anchors.push(norad::Anchor::new(
+            10.0,
+            20.0,
+            Some("top".parse().unwrap()),
+            None,
+            None,
+        ));
+        old.note = Some("drawn by hand".into());
+        let (_dir, ufo) = saved_font(&[old]);
+
+        let mut new = Glyph::new("B");
+        new.width = 640.0;
+        write_glyph_surgical(&ufo, &new).unwrap();
+
+        let font = norad::Font::load(&ufo).unwrap();
+        let glyph = font.get_glyph("B").unwrap();
+        assert_eq!(glyph.width, 640.0);
+        assert_eq!(glyph.anchors.len(), 1);
+        assert_eq!(glyph.note.as_deref(), Some("drawn by hand"));
+        assert!(glyph.codepoints.contains('B'));
+    }
+
+    #[test]
+    fn file_names_that_differ_only_in_case_do_not_collide() {
+        let mut upper = Glyph::new("A");
+        upper.width = 700.0;
+        let (_dir, ufo) = saved_font(&[upper]);
+
+        // "a_" maps to "a_.glif", which is "A_.glif" on a file system
+        // that ignores case.
+        let mut lower = Glyph::new("a_");
+        lower.width = 111.0;
+        write_glyph_surgical(&ufo, &lower).unwrap();
+
+        let font = norad::Font::load(&ufo).unwrap();
+        assert_eq!(font.get_glyph("A").unwrap().width, 700.0);
+        assert_eq!(font.get_glyph("a_").unwrap().width, 111.0);
+    }
+
+    #[test]
+    fn invalid_glyph_names_are_errors() {
+        let placed = PlacedGlyph::new(Outline { contours: vec![] }, 500.0);
+        for name in ["", "a\u{7}"] {
+            assert!(matches!(
+                to_glyph(name, &placed, &[]),
+                Err(TraceError::InvalidGlyphName(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn reverse_keeps_the_start_point() {
+        let mut c = square(0.0, 0.0, 100.0, false);
+        c.points.rotate_left(2);
+        let start = (c.points[0].x, c.points[0].y);
+        c.reverse();
+        assert_eq!((c.points[0].x, c.points[0].y), start);
+    }
+
+    #[test]
+    fn bounds_ignore_contours_without_segments() {
+        let mut o = Outline {
+            contours: vec![square(100.0, 100.0, 100.0, true)],
+        };
+        o.contours.push(Contour { points: vec![] });
+        let b = o.bounds().unwrap();
+        assert_eq!((b.x0, b.y0, b.x1, b.y1), (100.0, 100.0, 200.0, 200.0));
+
+        let lone = Outline {
+            contours: vec![Contour {
+                points: square(5.0, 5.0, 1.0, true).points[..1].to_vec(),
+            }],
+        };
+        assert!(lone.bounds().is_none());
     }
 
     #[test]

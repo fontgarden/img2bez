@@ -14,6 +14,14 @@ pub enum TraceError {
     #[error("invalid smooth boundary: {0}")]
     InvalidBoundary(&'static str),
 
+    /// A trace option or an input dimension is outside its valid range.
+    #[error("invalid input: {0}")]
+    InvalidInput(String),
+
+    /// A glyph name is not a valid UFO glyph name.
+    #[error("invalid glyph name {0:?}")]
+    InvalidGlyphName(String),
+
     /// The source image bytes could not be decoded.
     #[error("failed to decode image: {0}")]
     ImageLoad(#[from] image::ImageError),

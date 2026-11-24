@@ -50,6 +50,7 @@ pub fn trace_masters(
     images: &[&[u8]],
     opts: &TraceOptions,
 ) -> Result<(Vec<Outline>, CompatibilityReport), TraceError> {
+    opts.validate()?;
     if images.len() >= 2 {
         let raws = images
             .iter()

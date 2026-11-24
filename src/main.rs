@@ -770,6 +770,7 @@ fn run_masters(
     }
     let image_map = parse_image_map(&args.image)?;
     let codepoints = parse_unicode(args.unicode.as_deref())?;
+    opts.rtl_start |= codepoints.iter().copied().any(img2bez::is_rtl_codepoint);
     let unicodes: Vec<String> = codepoints
         .iter()
         .map(|c| format!("{:04X}", *c as u32))
@@ -1195,7 +1196,10 @@ fn parse_unicode(hex: Option<&str>) -> Result<Vec<char>, String> {
             let cp = u32::from_str_radix(cleaned, 16).map_err(|_| {
                 format!("invalid --unicode hex: {u:?} (expected e.g. 0041 or U+0041)")
             })?;
-            Ok(char::from_u32(cp).into_iter().collect())
+            let c = char::from_u32(cp).ok_or_else(|| {
+                format!("--unicode {u:?} is not a Unicode scalar value")
+            })?;
+            Ok(vec![c])
         }
         None => Ok(Vec::new()),
     }
@@ -1223,7 +1227,17 @@ fn parse_master_specs(
         .collect()
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> std::process::ExitCode {
+    match run() {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("error: {e}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+fn run() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
 
     // Subcommands take over the whole run.
@@ -1261,6 +1275,36 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     eprintln!();
     eprintln!("  img2bez \u{00b7} {}{}", name, unicode_str);
     eprintln!();
+
+    // Flags that the selected placement path does not read get a warning,
+    // so a silent no-op is visible.
+    match cli.fit_source {
+        FitSource::Canvas => {
+            let ink_only = [
+                ("--fit-y", cli.fit_y.is_some()),
+                ("--lsb", cli.lsb.is_some()),
+                ("--rsb", cli.rsb.is_some()),
+                ("--metrics-from", cli.metrics_from.is_some()),
+                ("--fit-y-from", cli.fit_y_from.is_some()),
+                ("--sidebearings-from", cli.sidebearings_from.is_some()),
+            ];
+            for (flag, _) in ink_only.iter().filter(|(_, set)| *set) {
+                eprintln!(
+                    "  warning     {flag} has no effect without \
+                     --fit-source ink"
+                );
+            }
+        }
+        FitSource::Ink => {
+            if cli.width.is_some() {
+                eprintln!(
+                    "  warning     --width has no effect with \
+                     --fit-source ink; the advance comes from the \
+                     sidebearings or --metrics-from"
+                );
+            }
+        }
+    }
 
     // Framed path (trace + place by metrics) or, with `--fit-source ink`,
     // deterministic ink-bounds placement. `comparison_dx` maps the placed
@@ -1409,11 +1453,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     match cli.format {
         OutputFormat::Ufo => {
-            let glyph = img2bez::ufo::to_glyph(&name, &placed, &codepoints)?;
-            let mut font =
-                img2bez::ufo::open_or_create_font(&output, &metrics)?;
-            font.default_layer_mut().insert_glyph(glyph);
-            font.save(&output)?;
+            img2bez::write_into_ufo(
+                &name,
+                &codepoints,
+                &placed,
+                &output,
+                &metrics,
+            )?;
         }
         OutputFormat::Glif => {
             let glyph = img2bez::glyph_from_placed(

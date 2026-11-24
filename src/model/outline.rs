@@ -164,7 +164,11 @@ impl Contour {
             out.push(pt);
         }
         self.points = out;
-        self.normalize_start(false);
+        // The old start point is now last. Rotate it back to the front so
+        // that reversal does not change which point starts the contour.
+        if self.points[n - 1].kind != PointKind::OffCurve {
+            self.points.rotate_right(1);
+        }
     }
 }
 
@@ -226,21 +230,21 @@ impl Outline {
             }
             odd
         };
-        for i in 0..n {
-            let probe = self.contours[i]
+        for (i, contour) in self.contours.iter_mut().enumerate() {
+            let probe = contour
                 .points
                 .iter()
                 .find(|p| p.kind != PointKind::OffCurve)
-                .or_else(|| self.contours[i].points.first())
+                .or_else(|| contour.points.first())
                 .map(|p| (p.x, p.y));
             let Some(probe) = probe else { continue };
             let depth = (0..n)
                 .filter(|&j| j != i && inside(probe, &polys[j]))
                 .count();
             let want_ccw = depth % 2 == 0;
-            let is_ccw = self.contours[i].signed_area() > 0.0;
+            let is_ccw = contour.signed_area() > 0.0;
             if want_ccw != is_ccw {
-                self.contours[i].reverse();
+                contour.reverse();
             }
         }
     }
@@ -309,7 +313,9 @@ impl Outline {
         use kurbo::Shape;
         self.to_bezpaths()
             .iter()
-            .map(|p| p.bounding_box())
+            .zip(&self.contours)
+            .filter(|(_, c)| c.points.len() >= 2)
+            .map(|(p, _)| p.bounding_box())
             .reduce(|a, b| a.union(b))
     }
 
@@ -570,6 +576,9 @@ pub(crate) fn num(v: f64) -> String {
         }
         if s.ends_with('.') {
             s.pop();
+        }
+        if s == "-0" {
+            s.remove(0);
         }
         s
     }

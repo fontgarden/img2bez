@@ -199,8 +199,9 @@ pub fn trace_gray(
 ///
 /// # Errors
 ///
-/// [`TraceError::NoContours`] if the field has no ink at the zero
-/// level.
+/// [`TraceError::InvalidInput`] if `field` is not `width * height`
+/// samples or a supersampled side is larger than 65,536;
+/// [`TraceError::NoContours`] if the field has no ink at the zero level.
 pub fn trace_sdf(
     width: usize,
     height: usize,
@@ -209,9 +210,30 @@ pub fn trace_sdf(
     opts: &TraceOptions,
 ) -> Result<Outline, TraceError> {
     let t_start = trace_timer_now();
-    let s = supersample.max(1) as i32;
+    opts.validate()?;
+    if width.checked_mul(height) != Some(field.len()) {
+        return Err(TraceError::InvalidInput(format!(
+            "field has {} samples, expected {width} x {height}",
+            field.len()
+        )));
+    }
+    let supersample = supersample.max(1);
+    let virtual_size = |n: usize| {
+        n.checked_mul(supersample)
+            .filter(|&v| v <= MAX_FIELD_SIDE)
+            .ok_or_else(|| {
+                TraceError::InvalidInput(format!(
+                    "field side {n} x supersample {supersample} is \
+                     larger than {MAX_FIELD_SIDE}"
+                ))
+            })
+    };
+    let (vw, vh) = (virtual_size(width)? as i32, virtual_size(height)? as i32);
+    if vw == 0 || vh == 0 {
+        return Err(TraceError::NoContours);
+    }
+    let s = supersample as i32;
     let (w, h) = (width as i32, height as i32);
-    let (vw, vh) = (w * s, h * s);
     let sample = move |x: i32, y: i32| -> f64 {
         if x < 0 || y < 0 || x >= vw || y >= vh || w == 0 || h == 0 {
             return -1.0;
@@ -246,6 +268,9 @@ pub fn trace_sdf(
     outline.normalize_starts(opts.rtl_start);
     Ok(outline)
 }
+
+/// Largest supersampled side that [`trace_sdf`] accepts.
+const MAX_FIELD_SIDE: usize = 65_536;
 
 /// Measure no-reference [`ImageStats`] for raw image bytes.
 ///
@@ -426,7 +451,17 @@ pub(crate) fn placement_prework(
     opts: &TraceOptions,
     placement: &PlacementOptions,
 ) -> Result<(TraceOptions, PlacementGeom), TraceError> {
+    opts.validate()?;
     let (w, h) = raw.dimensions();
+    if w == 0 || h == 0 {
+        return Err(TraceError::NoContours);
+    }
+    let band_height = placement.vertical.height();
+    if !(band_height.is_finite() && band_height > 0.0) {
+        return Err(TraceError::InvalidInput(
+            "placement band height must be finite and greater than 0".into(),
+        ));
+    }
     let threshold = bitmap::resolve_threshold(raw, opts);
 
     let ink = placement::ink_bounds(raw, threshold, opts.invert);
@@ -506,7 +541,9 @@ pub fn trace_into_ufo(
     opts: &TraceOptions,
     metrics: &FontMetrics,
 ) -> Result<(), TraceError> {
-    let outline = trace_file(image_path, opts)?;
+    let mut opts = opts.clone();
+    opts.rtl_start |= codepoints.iter().copied().any(is_rtl_codepoint);
+    let outline = trace_file(image_path, &opts)?;
     let placed = place(&outline, metrics);
     write_into_ufo(glyph_name, codepoints, &placed, ufo_path, metrics)
 }

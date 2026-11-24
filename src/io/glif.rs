@@ -86,6 +86,9 @@ pub(crate) fn format_coord(value: f64) -> String {
     if s.ends_with('.') {
         s.pop();
     }
+    if s == "-0" {
+        s.remove(0);
+    }
     s
 }
 
