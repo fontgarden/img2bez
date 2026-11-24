@@ -490,6 +490,51 @@ mod tests {
     }
 
     #[test]
+    fn rounded_stem_keeps_short_terminal_flats() {
+        // A 70x700 px stem with r=22 rounded corners, as in a light
+        // rounded sans "I": each terminal is a 26 px flat between two
+        // drawn rounds, shorter than the free-standing run minimum.
+        let (w, h, r) = (70.0, 700.0, 22.0);
+        let mut points = Vec::new();
+        let edge = |a: (f64, f64), b: (f64, f64), points: &mut Vec<_>| {
+            let steps = (b.0 - a.0).hypot(b.1 - a.1).ceil() as usize;
+            for i in 0..steps {
+                let t = i as f64 / steps as f64;
+                points.push((a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t));
+            }
+        };
+        let arc = |cx: f64, cy: f64, a0: f64, points: &mut Vec<_>| {
+            for i in 0..35 {
+                let a = a0 + i as f64 / 35.0 * std::f64::consts::FRAC_PI_2;
+                points.push((cx + r * a.cos(), cy + r * a.sin()));
+            }
+        };
+        let half_pi = std::f64::consts::FRAC_PI_2;
+        edge((r, 0.0), (w - r, 0.0), &mut points);
+        arc(w - r, r, -half_pi, &mut points);
+        edge((w, r), (w, h - r), &mut points);
+        arc(w - r, h - r, 0.0, &mut points);
+        edge((w - r, h), (r, h), &mut points);
+        arc(r, h - r, half_pi, &mut points);
+        edge((0.0, h - r), (0.0, r), &mut points);
+        arc(r, r, std::f64::consts::PI, &mut points);
+        let contour = SubpixelContour { points };
+        let path = trace_contour(&contour, 0.5, 1.0, 12.0, false, false, None);
+        let count = |line: bool| {
+            path.elements()
+                .iter()
+                .filter(|el| match el {
+                    PathEl::LineTo(..) => line,
+                    PathEl::CurveTo(..) => !line,
+                    _ => false,
+                })
+                .count()
+        };
+        assert_eq!(count(true), 4, "two stem sides and two terminal flats");
+        assert_eq!(count(false), 4, "four corner rounds");
+    }
+
+    #[test]
     fn quarter_circle_fits_one_cubic() {
         let samples: Vec<Point> = (0..=157)
             .map(|i| {

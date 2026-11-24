@@ -202,7 +202,15 @@ pub(super) fn detect_straight_runs(
         let chord = dist(smoothed[i % n], smoothed[j % n]);
         let len = j - i;
         if len >= 2 {
-            let min_chord = if near_corner(i % n) && near_corner(j % n) {
+            let min_chord = if (near_corner(i % n) && near_corner(j % n))
+                || between_tight_rounds(
+                    smoothed,
+                    turns,
+                    i % n,
+                    j % n,
+                    floor.max(chord * STRAIGHT_DEV_SLOPE),
+                    n,
+                ) {
                 STRAIGHT_MIN_CHORD_AT_CORNER
             } else {
                 STRAIGHT_MIN_CHORD
@@ -399,6 +407,56 @@ fn keep_anchored_runs(
         .zip(keep)
         .filter_map(|(r, k)| k.then_some(r))
         .collect()
+}
+
+/// Ratio between the sag an arc of the flank curvature would show over
+/// the run's chord and the deviation the run actually stayed under.
+const ROUND_FLAT_MIN_SAG_RATIO: f64 = 4.0;
+
+/// True when the straight run `start..end` sits between two tight
+/// rounds: on both sides, the mean curvature of the next
+/// `ARC_FLAT_FLANK_WINDOW` samples is so high that an arc of that
+/// curvature would sag `ROUND_FLAT_MIN_SAG_RATIO` times more over the
+/// run's chord than the run deviates. Such a run cannot be the flat
+/// part of the neighboring arc, so it is a drawn flat between rounded
+/// corners (a rounded stem terminal), and it takes the corner minimum
+/// chord. A flat inside a smooth arc has a sag ratio near 1.
+fn between_tight_rounds(
+    smoothed: &[(f64, f64)],
+    turns: &[f64],
+    start: usize,
+    end: usize,
+    allowed_dev: f64,
+    n: usize,
+) -> bool {
+    let chord = dist(smoothed[start], smoothed[end]);
+    if chord < STRAIGHT_MIN_CHORD_AT_CORNER || n < 4 * ARC_FLAT_FLANK_WINDOW {
+        return false;
+    }
+    // Mean |curvature| (rad/px) over the flank window beyond `from`.
+    let flank_curvature = |from: usize, back: bool| -> f64 {
+        let idx = |q: usize| {
+            if back {
+                (from + n - q) % n
+            } else {
+                (from + q) % n
+            }
+        };
+        let turn: f64 =
+            (1..=ARC_FLAT_FLANK_WINDOW).map(|q| turns[idx(q)]).sum();
+        let length: f64 = (1..=ARC_FLAT_FLANK_WINDOW)
+            .map(|q| dist(smoothed[idx(q - 1)], smoothed[idx(q)]))
+            .sum();
+        if length > 0.0 {
+            turn.abs() / length
+        } else {
+            0.0
+        }
+    };
+    let min_sag = ROUND_FLAT_MIN_SAG_RATIO * allowed_dev;
+    [flank_curvature(start, true), flank_curvature(end, false)]
+        .into_iter()
+        .all(|k| chord * chord * k / 8.0 >= min_sag)
 }
 
 /// The 9 samples centered on `center` (cyclic).

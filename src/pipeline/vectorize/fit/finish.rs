@@ -11,8 +11,8 @@ use super::{
     CORNER_SLIVER_MAX_CHORD, CORNER_SLIVER_MAX_REACH, FittedContour,
     HARMONIZE_MAX_SHIFT, MICRO_LINE_MAX_CHORD, MICRO_LINE_MAX_TURN,
     SHORT_CUBIC_MAX_CHORD, SHORT_CUBIC_MAX_HANDLE,
-    SHORT_STRAIGHT_MAX_DEVIATION, SMOOTH_JOIN_MAX_DEG, SplitKind,
-    angle_between, dist_pt, line_intersection,
+    SHORT_STRAIGHT_MAX_DEVIATION, SMOOTH_JOIN_MAX_DEG, STRAIGHT_MIN_CHORD,
+    SplitKind, angle_between, dist_pt, line_intersection,
 };
 
 // ── Stage 5a: post-fit cleanup ───────────────────────────────────────
@@ -86,6 +86,19 @@ pub(super) fn collapse_corner_slivers(contour: FittedContour) -> FittedContour {
         }
         let chord = (contour.segs[i][3] - contour.segs[i][0]).hypot();
         if chord > CORNER_SLIVER_MAX_CHORD {
+            continue;
+        }
+        // A line shorter than the free-standing minimum with no corner at
+        // either end was accepted only as a flat between drawn rounds
+        // (`runs::between_tight_rounds`); its rounds are not slivers.
+        let round_flat = |l: usize| {
+            let m = (l + 1) % n;
+            (contour.segs[l][3] - contour.segs[l][0]).hypot()
+                < STRAIGHT_MIN_CHORD
+                && contour.joint_kind[l] != SplitKind::Corner
+                && contour.joint_kind[m] != SplitKind::Corner
+        };
+        if round_flat(p) || round_flat(nx) {
             continue;
         }
         let d = match line_intersection(
