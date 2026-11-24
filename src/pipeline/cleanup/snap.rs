@@ -14,7 +14,7 @@ const ROUND_MAX_DEVIATION: f64 = 1.5;
 /// Snap on-curve points to a grid. Off-curve control points are NOT snapped,
 /// preserving curve shape.
 pub fn to_grid(path: &BezPath, grid: f64) -> BezPath {
-    to_grid_with(path, |v| (v / grid).round() * grid)
+    to_grid_with(path, grid, |v| (v / grid).round() * grid)
 }
 
 /// Snap on-curve points to a two-tier dyadic self-labeling grid: each
@@ -30,7 +30,7 @@ pub fn to_grid(path: &BezPath, grid: f64) -> BezPath {
 /// before trusting the structure/correction split (see
 /// `TraceOptions::structure_grid`).
 pub fn to_two_tier_grid(path: &BezPath, fine: f64, structure: f64) -> BezPath {
-    to_grid_with(path, move |v| {
+    to_grid_with(path, fine, move |v| {
         let s = (v / structure).round() * structure; // nearest structure line
         if (v - s).abs() <= fine {
             s // structural: on the coarse grid
@@ -40,8 +40,110 @@ pub fn to_two_tier_grid(path: &BezPath, fine: f64, structure: f64) -> BezPath {
     })
 }
 
+/// A line whose endpoints differ by less than this fraction of one grid
+/// step on one axis, and that is at least [`AXIS_LINE_MIN_ASPECT`] times
+/// longer on the other axis, is an axis-parallel line with tracing noise.
+const AXIS_LINE_MAX_OFFSET: f64 = 0.6;
+/// Minimum length-to-offset ratio of a line that is made axis-parallel
+/// (16 is a slope of 3.6 degrees).
+const AXIS_LINE_MIN_ASPECT: f64 = 16.0;
+
+/// Give both endpoints of each nearly axis-parallel line the same
+/// coordinate on the minor axis, so that the grid snap cannot round them to
+/// different grid lines and tilt the line by one grid step.
+fn align_axis_lines(path: &BezPath, grid_step: f64) -> BezPath {
+    let mut elements: Vec<PathEl> = path.elements().to_vec();
+    let max_offset = AXIS_LINE_MAX_OFFSET * grid_step;
+    let end_point = |el: &PathEl| match *el {
+        PathEl::MoveTo(p)
+        | PathEl::LineTo(p)
+        | PathEl::CurveTo(_, _, p)
+        | PathEl::QuadTo(_, p) => Some(p),
+        PathEl::ClosePath => None,
+    };
+    let set_end_point = |el: &mut PathEl, to: Point| match el {
+        PathEl::MoveTo(p)
+        | PathEl::LineTo(p)
+        | PathEl::CurveTo(_, _, p)
+        | PathEl::QuadTo(_, p) => *p = to,
+        PathEl::ClosePath => {}
+    };
+    let mut start = 0;
+    while start < elements.len() {
+        let end = (start + 1..elements.len())
+            .find(|&i| matches!(elements[i], PathEl::MoveTo(_)))
+            .unwrap_or(elements.len());
+        // Element indices that end on an on-curve point, in order.
+        let anchors: Vec<usize> = (start..end)
+            .filter(|&i| end_point(&elements[i]).is_some())
+            .collect();
+        let closed = elements[start..end]
+            .iter()
+            .any(|el| matches!(el, PathEl::ClosePath));
+        if let (Some(&first), Some(&last)) = (anchors.first(), anchors.last()) {
+            let first_point = end_point(&elements[first]).unwrap_or_default();
+            let last_point = end_point(&elements[last]).unwrap_or_default();
+            // An explicit closing segment repeats the start point. Both
+            // copies must move together.
+            let repeats_start =
+                last != first && (last_point - first_point).hypot() < 1e-9;
+            // Lines as (element that ends at the line start, element that
+            // ends at the line end).
+            let mut lines: Vec<(usize, usize)> = anchors
+                .windows(2)
+                .filter(|w| matches!(elements[w[1]], PathEl::LineTo(_)))
+                .map(|w| (w[0], w[1]))
+                .collect();
+            if closed && !repeats_start && last != first {
+                lines.push((last, first));
+            }
+            for (from, to) in lines {
+                let (Some(a), Some(b)) =
+                    (end_point(&elements[from]), end_point(&elements[to]))
+                else {
+                    continue;
+                };
+                let d = b - a;
+                let (mut a2, mut b2) = (a, b);
+                if d.x != 0.0
+                    && d.x.abs() <= max_offset
+                    && d.y.abs() >= AXIS_LINE_MIN_ASPECT * d.x.abs()
+                {
+                    let x = 0.5 * (a.x + b.x);
+                    a2.x = x;
+                    b2.x = x;
+                } else if d.y != 0.0
+                    && d.y.abs() <= max_offset
+                    && d.x.abs() >= AXIS_LINE_MIN_ASPECT * d.y.abs()
+                {
+                    let y = 0.5 * (a.y + b.y);
+                    a2.y = y;
+                    b2.y = y;
+                } else {
+                    continue;
+                }
+                for (index, point) in [(from, a2), (to, b2)] {
+                    set_end_point(&mut elements[index], point);
+                    if repeats_start && index == first {
+                        set_end_point(&mut elements[last], point);
+                    } else if repeats_start && index == last {
+                        set_end_point(&mut elements[first], point);
+                    }
+                }
+            }
+        }
+        start = end;
+    }
+    BezPath::from_vec(elements)
+}
+
 /// Apply a coordinate-snapping function to on-curve points only.
-fn to_grid_with(path: &BezPath, snap_coord: impl Fn(f64) -> f64) -> BezPath {
+fn to_grid_with(
+    path: &BezPath,
+    grid_step: f64,
+    snap_coord: impl Fn(f64) -> f64,
+) -> BezPath {
+    let path = &align_axis_lines(path, grid_step);
     let snap = |p: Point| Point::new(snap_coord(p.x), snap_coord(p.y));
     BezPath::from_vec(
         path.elements()

@@ -22,6 +22,10 @@ pub(crate) fn trace_luma(
     config: &TraceOptions,
     t_start: Option<Instant>,
 ) -> Result<Outline, TraceError> {
+    config.validate()?;
+    if raw.width() == 0 || raw.height() == 0 {
+        return Err(TraceError::NoContours);
+    }
     let (raw, threshold, (upscaled, soft)) = preprocess_luma(raw, config);
     let mut config = config.clone();
     config.corner_smear = upscaled;
@@ -115,7 +119,9 @@ fn downscale_if_blocked(img: &image::GrayImage) -> Option<image::GrayImage> {
     if w < 64 || h < 64 || w % 2 != 0 || h % 2 != 0 {
         return None;
     }
-    let mut uniform = 0u64;
+    let block = |bx: u32, by: u32| img.get_pixel(bx * 2, by * 2).0[0] as i32;
+    let mut mixed = 0u64;
+    let mut edges = 0u64;
     let total = (w / 2) as u64 * (h / 2) as u64;
     for by in 0..h / 2 {
         for bx in 0..w / 2 {
@@ -125,14 +131,23 @@ fn downscale_if_blocked(img: &image::GrayImage) -> Option<image::GrayImage> {
             let v = [p(0, 0), p(1, 0), p(0, 1), p(1, 1)];
             let min = *v.iter().min().unwrap();
             let max = *v.iter().max().unwrap();
-            if max - min <= 2 {
-                uniform += 1;
+            if max - min > 2 {
+                mixed += 1;
+            }
+            // A block on an ink edge differs from the next block.
+            let differs = |nx: u32, ny: u32| {
+                nx < w / 2 && ny < h / 2 && (block(nx, ny) - v[0]).abs() > 2
+            };
+            if differs(bx + 1, by) || differs(bx, by + 1) {
+                edges += 1;
             }
         }
     }
-    // A genuine nearest-neighbor upscale has (almost) EVERY block uniform;
-    // anything less means real AA boundaries.
-    if uniform < total - total / 2000 {
+    // A genuine nearest-neighbor upscale has (almost) EVERY block uniform,
+    // including the blocks on ink edges. Counting against the edge blocks
+    // too keeps a small anti-aliased glyph on a large canvas, where the
+    // uniform background outnumbers everything, at full resolution.
+    if mixed > total / 2000 || mixed * 20 > edges {
         return None;
     }
     Some(image::GrayImage::from_fn(w / 2, h / 2, |x, y| {
@@ -147,6 +162,9 @@ const LOWRES_MAX_EXTENT: u32 = 200;
 const LOWRES_TARGET_EXTENT: u32 = 400;
 /// Hard cap on the smoothing upscale factor (guards tiny / blank inputs).
 const LOWRES_MAX_FACTOR: f64 = 8.0;
+
+/// Largest canvas (pixels) that the smoothing upscale may produce.
+const MAX_UPSCALED_PIXELS: f64 = 4096.0 * 4096.0;
 
 /// Background-relative ink bbox `(min_x, min_y, max_x, max_y)`, or `None` if
 /// no ink. Background sampled from the four corners; ink differs by >40
@@ -190,6 +208,12 @@ fn upscale_if_lowres(img: &image::GrayImage) -> Option<image::GrayImage> {
         return None;
     }
     let (w, h) = img.dimensions();
+    // The whole canvas is resized, so a large canvas limits the factor.
+    let pixel_limit = (MAX_UPSCALED_PIXELS / (w as f64 * h as f64)).sqrt();
+    let factor = factor.min(pixel_limit.floor());
+    if factor < 2.0 {
+        return None;
+    }
     let nw = ((w as f64) * factor).round().max(1.0) as u32;
     let nh = ((h as f64) * factor).round().max(1.0) as u32;
     Some(image::imageops::resize(

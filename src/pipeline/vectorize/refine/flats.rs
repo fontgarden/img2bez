@@ -419,7 +419,7 @@ fn try_flat(
             .iter()
             .position(|&(l, _)| l <= FLAT_NARROW_TIE * global)
             .unwrap();
-        let wdt = WIDTHS[wi];
+        let wdt = widths[wi];
         let step = (deep_lim - shallow_lim) / STEPS as f64;
         let t = golden_min(
             |t| eval0(t, wdt),

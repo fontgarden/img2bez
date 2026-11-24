@@ -26,7 +26,9 @@ const FRAME_CONTOUR_THRESHOLD: f64 = 0.9;
 /// A frame-sized contour is discarded only when it also HUGS the border
 /// (this fraction of points within FRAME_BORDER_PX of the edge): a scan's
 /// frame line runs along the border, a tightly cropped glyph doesn't.
-const FRAME_HUG_FRACTION: f64 = 0.5;
+/// A rectilinear glyph cropped flush to the image (H, E, L) has 0.5 to 0.6
+/// of its outline on the border, so the limit must stay above that.
+const FRAME_HUG_FRACTION: f64 = 0.8;
 const FRAME_BORDER_PX: f64 = 2.5;
 
 /// Extract the glyph's iso-contours: marching-squares boundaries at the

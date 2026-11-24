@@ -1102,6 +1102,14 @@ fn fit_joint(
             })
             .max()
             .unwrap_or(2);
+        // Every master must get the same span count, and a span needs two
+        // samples, so the master with the fewest samples limits `k`.
+        let k = samples
+            .iter()
+            .map(|s| s.len().saturating_sub(1))
+            .min()
+            .map_or(k, |limit| k.min(limit))
+            .max(1);
         for (mi, s) in samples.iter().enumerate() {
             let (spans, bounds) = split_equal_arc(s, k);
             // One tangent per interior boundary, shared by both adjacent

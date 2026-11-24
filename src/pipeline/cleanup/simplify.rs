@@ -70,8 +70,9 @@ fn simplify_contour(
     mut segs: Vec<PathSeg>,
     extremum_keep_dev: f64,
 ) -> Vec<PathSeg> {
-    // Photo profile: lift short LINE segments to cubics so the cubic-only
-    // merge can collapse a soft scan's wobbly stem. Clean/wild keep lines.
+    // Photo profile: lift LINE segments to cubics so the cubic-only merge
+    // can collapse a soft scan's wobbly stem. Lines that no merge consumes
+    // are restored below. Clean/wild keep lines.
     if extremum_keep_dev >= 0.0 {
         for s in segs.iter_mut() {
             if let PathSeg::Line(l) = *s {
@@ -152,6 +153,19 @@ fn simplify_contour(
         }
         if !removed {
             break;
+        }
+    }
+    // A lifted line that no merge consumed still has its control points
+    // exactly on the chord thirds. Write it back as a line, so that the
+    // photo profile keeps straight edges straight.
+    if extremum_keep_dev >= 0.0 {
+        for s in segs.iter_mut() {
+            if let PathSeg::Cubic(c) = *s
+                && c.p1 == c.p0.lerp(c.p3, 1.0 / 3.0)
+                && c.p2 == c.p0.lerp(c.p3, 2.0 / 3.0)
+            {
+                *s = PathSeg::Line(kurbo::Line::new(c.p0, c.p3));
+            }
         }
     }
     segs

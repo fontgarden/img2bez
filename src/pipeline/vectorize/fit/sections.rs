@@ -279,7 +279,9 @@ pub(in crate::pipeline::vectorize) fn constrained_cubic_fit(
             beta = (xx * yd - xy * xd) / det;
         }
         let min_len = (chord * 0.02).max(1e-6);
-        let max_len = chord * 1.2;
+        // A section that starts and ends on the same sample has a zero
+        // chord, so the upper bound must not go below the lower bound.
+        let max_len = (chord * 1.2).max(min_len);
         alpha = alpha.clamp(min_len, max_len);
         beta = beta.clamp(min_len, max_len);
 

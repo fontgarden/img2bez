@@ -169,6 +169,10 @@ pub(super) fn detect_round_corner_brackets(
 /// Count turn spikes ignoring the designed-corner gates: the NOISE probe
 /// for adaptive smoothing (a stair-stepped boundary is dense with spikes;
 /// real glyphs have a corner every 50+ samples).
+///
+/// Stair steps turn left and right in equal numbers. When every spike
+/// turns the same way the boundary is a small polygon (the chamfered
+/// square of a dot), and the count is zero.
 pub(super) fn count_turn_spikes(
     turns: &[f64],
     n: usize,
@@ -181,11 +185,15 @@ pub(super) fn count_turn_spikes(
     let mut clusters = 0usize;
     let mut last: Option<usize> = None;
     let mut first: Option<usize> = None;
+    let mut left = false;
+    let mut right = false;
     for i in 0..n {
         let c = turns[(i + n - 1) % n] + turns[i] + turns[(i + 1) % n];
         if c.abs() < central_min {
             continue;
         }
+        left |= c > 0.0;
+        right |= c < 0.0;
         if first.is_none() {
             first = Some(i);
         }
@@ -203,6 +211,9 @@ pub(super) fn count_turn_spikes(
         && (f + n - l) % n <= 2
     {
         clusters -= 1;
+    }
+    if !(left && right) {
+        return 0;
     }
     clusters
 }

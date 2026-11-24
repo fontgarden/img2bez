@@ -19,6 +19,10 @@ use super::{
     SplitKind,
 };
 
+/// Mean absolute turn that a small closed contour may have, as a multiple
+/// of the 2*pi/n floor of a convex loop with n samples.
+const SMALL_LOOP_TURN_ALLOWANCE: f64 = 1.5;
+
 /// Stages 1-3 of `trace_contour`: resample, adaptively smooth, and decide the
 /// structure (corners, straight runs, extrema, inflections).
 pub(in crate::pipeline::vectorize) fn plan_contour(
@@ -40,9 +44,15 @@ pub(in crate::pipeline::vectorize) fn plan_contour(
     let mut sigma = (SMOOTH_SIGMA * smoothing).clamp(0.05, 50.0);
     let mut smoothed = gaussian_smooth_closed(&resampled, sigma);
     let mut turns = vertex_turns(&smoothed);
+    // A closed loop turns by 2*pi in total, so the mean absolute turn of
+    // even a perfect circle is 2*pi/n. On a small contour that floor is
+    // above MAX_MEAN_ABS_TURN, and without this allowance the smoothing
+    // always escalated and shrank the contour.
+    let max_mean_turn = MAX_MEAN_ABS_TURN
+        .max(SMALL_LOOP_TURN_ALLOWANCE * std::f64::consts::TAU / n as f64);
     for _ in 0..4 {
         let mean_turn = turns.iter().map(|t| t.abs()).sum::<f64>() / n as f64;
-        if mean_turn <= MAX_MEAN_ABS_TURN
+        if mean_turn <= max_mean_turn
             && count_turn_spikes(&turns, n, corner_deg)
                 <= n / MIN_SAMPLES_PER_CORNER
         {

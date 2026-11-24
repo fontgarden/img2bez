@@ -122,7 +122,9 @@ pub(super) fn drop_arc_chain_runs(
                 drop[k % m] = true;
             }
         }
-        i = (j + 1).max(i + 1);
+        // Run j ended this chain. It can also start the next chain, for
+        // example when the arc direction reverses at j.
+        i = j.max(i + 1);
     }
     runs.into_iter()
         .enumerate()
@@ -301,7 +303,7 @@ fn keep_anchored_runs(
         (1..=ARC_FLAT_FLANK_WINDOW)
             .map(|q| {
                 let idx = if back {
-                    (from + n - q) % n
+                    (from + n - q % n) % n
                 } else {
                     (from + q) % n
                 };
