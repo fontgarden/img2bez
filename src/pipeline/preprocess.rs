@@ -232,8 +232,12 @@ fn trace_subpixel_pipeline(
 ) -> Result<Outline, TraceError> {
     let dims = raw.dimensions();
     log_load(dims, "sub-pixel iso", config);
-    let curves = vectorize::trace_subpixel(&raw, threshold, config);
-    finish_trace(curves, dims, config, t_start)
+    let (curves, ledgers) = if vectorize::oracle::enabled() {
+        vectorize::trace_subpixel_recorded(&raw, threshold, config, true)
+    } else {
+        (vectorize::trace_subpixel(&raw, threshold, config), None)
+    };
+    finish_trace_recorded(curves, dims, config, t_start, ledgers)
 }
 
 fn log_load(dims: (u32, u32), pipeline: &str, config: &TraceOptions) {
@@ -254,6 +258,19 @@ pub(crate) fn finish_trace(
     dims: (u32, u32),
     config: &TraceOptions,
     t_start: Option<Instant>,
+) -> Result<Outline, TraceError> {
+    finish_trace_recorded(curves, dims, config, t_start, None)
+}
+
+/// [`finish_trace`] that also records the cleanup passes in `ledgers` (one
+/// per curve, from [`vectorize::trace_subpixel_recorded`]) and reports
+/// them. The outline does not depend on `ledgers`.
+fn finish_trace_recorded(
+    curves: Vec<BezPath>,
+    dims: (u32, u32),
+    config: &TraceOptions,
+    t_start: Option<Instant>,
+    mut ledgers: Option<Vec<vectorize::oracle::ContourLedger>>,
 ) -> Result<Outline, TraceError> {
     let h = dims.1;
     let scale = config.em_height / h as f64;
@@ -278,8 +295,14 @@ pub(crate) fn finish_trace(
         }
         curves.clone()
     } else {
-        cleanup::process(&curves, config)
+        match ledgers.as_deref_mut() {
+            Some(l) => cleanup::process_recorded(&curves, config, Some(l)),
+            None => cleanup::process(&curves, config),
+        }
     };
+    if let Some(ledgers) = &ledgers {
+        vectorize::oracle::emit(ledgers);
+    }
 
     let mut steps: Vec<&str> = Vec::new();
     if config.fix_direction {

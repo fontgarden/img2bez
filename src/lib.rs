@@ -46,6 +46,9 @@
 //! `IMG2BEZ_DEBUG_NO_CLEANUP` (skip all post-processing),
 //! `IMG2BEZ_DEBUG_PIXELDIFF` (save a 1:1 pixel diff image),
 //! `IMG2BEZ_DEBUG_JOINT` / `IMG2BEZ_DEBUG_JOINT_EXTREMA` (joint masters),
+//! `IMG2BEZ_DEBUG_ORACLE=1` (distance to the raw source boundary after
+//! every geometry pass; also a `source_oracle` JSONL record per contour
+//! when `IMG2BEZ_LOG_DECISIONS` is set),
 //! `IMG2BEZ_PHOTO_FAIR_DEV` (photo fairing-threshold override).
 //!
 //! Two logging variables cause **file writes** when set:

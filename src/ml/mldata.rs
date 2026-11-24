@@ -44,6 +44,18 @@ fn num(v: f64) -> String {
     }
 }
 
+/// Append one record whose members after the tag and kind are the
+/// preformatted JSON members `body` (no surrounding braces).
+pub(crate) fn log_json(kind: &str, body: &str) {
+    let Some(m) = sink() else { return };
+    let tag = std::env::var("IMG2BEZ_LOG_TAG").unwrap_or_default();
+    let s =
+        format!("{{\"tag\":\"{}\",\"kind\":\"{kind}\",{body}}}\n", esc(&tag));
+    if let Ok(mut f) = m.lock() {
+        let _ = f.write_all(s.as_bytes());
+    }
+}
+
 /// Append one decision record. `pos` is in the gate's own coordinate space
 /// (pixels for fit/refine gates, font units for cleanup gates — implied by
 /// `kind`). `fields` are the features the gate decided on; `decision` is

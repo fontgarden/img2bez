@@ -16,6 +16,7 @@ mod straighten;
 use kurbo::BezPath;
 
 use crate::model::config::TraceOptions;
+use crate::pipeline::vectorize::oracle::ContourLedger;
 
 /// Max angle (degrees) from exact H/V before a handle is snapped; catches
 /// residual off-axis handles introduced by grid snapping.
@@ -33,10 +34,29 @@ const PHOTO_FAIR_DEV: f64 = 3.0;
 /// snap → inflection anchoring → chamfer → handle evening → handle cap →
 /// integer handle rounding.
 pub fn process(paths: &[BezPath], config: &TraceOptions) -> Vec<BezPath> {
+    process_recorded(paths, config, None)
+}
+
+/// [`process`] that also records the source deviation of every contour
+/// after every pass in `ledgers` (one per path, same order). The ledgers
+/// only read the paths; the result is the same with and without them.
+pub(crate) fn process_recorded(
+    paths: &[BezPath],
+    config: &TraceOptions,
+    mut ledgers: Option<&mut [ContourLedger]>,
+) -> Vec<BezPath> {
+    let mut note = |pass: &'static str, result: &[BezPath]| {
+        if let Some(ledgers) = ledgers.as_deref_mut() {
+            for (l, p) in ledgers.iter_mut().zip(result) {
+                l.record_path(pass, p, true);
+            }
+        }
+    };
     let mut result = paths.to_vec();
 
     if config.fix_direction {
         result = direction::fix_directions(&result);
+        note("fix_directions", &result);
     }
 
     // Faithful mode: the contour is the truth; no design cleanup.
@@ -60,6 +80,7 @@ pub fn process(paths: &[BezPath], config: &TraceOptions) -> Vec<BezPath> {
             .map(straighten::flatten_straight_runs)
             .collect(),
     );
+    note("flatten_straight_runs", &result);
 
     let fair_dev = if config.profile == crate::model::config::Profile::Photo {
         // IMG2BEZ_PHOTO_FAIR_DEV overrides the default for offline tuning
@@ -78,6 +99,7 @@ pub fn process(paths: &[BezPath], config: &TraceOptions) -> Vec<BezPath> {
             .map(|p| simplify::remove_redundant_points(p, fair_dev))
             .collect(),
     );
+    note("remove_redundant_points", &result);
 
     if config.grid > 0 {
         let grid = config.grid as f64;
@@ -95,6 +117,7 @@ pub fn process(paths: &[BezPath], config: &TraceOptions) -> Vec<BezPath> {
                 result.iter().map(|p| snap::to_grid(p, grid)).collect()
             },
         );
+        note("grid_snap", &result);
     }
 
     // H/V snap spares smooth inflection points (their near-axis tangents are
@@ -116,6 +139,7 @@ pub fn process(paths: &[BezPath], config: &TraceOptions) -> Vec<BezPath> {
             })
             .collect(),
     );
+    note("hv_handles", &result);
 
     // Inflection anchoring runs after H/V snap so its off-axis handles
     // survive; the new point is grid-snapped here.
@@ -127,6 +151,7 @@ pub fn process(paths: &[BezPath], config: &TraceOptions) -> Vec<BezPath> {
             .map(|p| inflection::split_inflections(p, grid))
             .collect(),
     );
+    note("split_inflections", &result);
 
     if config.chamfer_size > 0.0 {
         let size = config.chamfer_size;
@@ -138,10 +163,12 @@ pub fn process(paths: &[BezPath], config: &TraceOptions) -> Vec<BezPath> {
                 .map(|p| chamfer::chamfer(p, size, min))
                 .collect(),
         );
+        note("chamfer", &result);
     }
 
     result =
         constrain(&result, result.iter().map(even::even_handles).collect());
+    note("even_handles", &result);
 
     // Last geometric pass: clamp handles the stages above pushed outside
     // their magic triangle (H/V snap and inflection anchoring rotate handle
@@ -157,12 +184,14 @@ pub fn process(paths: &[BezPath], config: &TraceOptions) -> Vec<BezPath> {
             .map(|(p, r)| even::cap_handles(p, r, pos_tol))
             .collect(),
     );
+    note("cap_handles", &result);
 
     if config.grid > 0 {
         result = constrain(
             &result,
             result.iter().map(snap::round_handles).collect(),
         );
+        note("round_handles", &result);
     }
 
     result

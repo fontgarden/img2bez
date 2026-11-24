@@ -133,7 +133,9 @@ struct BandPt {
 pub(super) fn refine_contour(
     mut contour: FittedContour,
     rt: &RasterTarget,
+    mut ledger: Option<&mut super::oracle::ContourLedger>,
 ) -> FittedContour {
+    use super::fit::note;
     if contour.segs.len() < 2 {
         return contour;
     }
@@ -151,17 +153,21 @@ pub(super) fn refine_contour(
     // Pass 1: rebuild junction valleys as tiny axis-aligned flats where
     // the raster prefers them.
     contour = junction_flats(contour, rt, ink_left, debug);
+    note(&mut ledger, "junction_flats", &contour);
 
     // Pass 2: re-express inflection-bridging straight runs as one smooth
     // inflection point flanked by two curves.
     contour = smooth_inflection_lines(contour, rt, ink_left, debug);
+    note(&mut ledger, "smooth_inflection_lines", &contour);
 
     // Pass 3: collapse a vestigial micro-line at a sharp line-line corner
     // into the single true vertex.
     contour = collapse_corner_micro_lines(contour, rt, ink_left, debug);
+    note(&mut ledger, "collapse_corner_micro_lines", &contour);
 
     // Pass 4: weld a convex tip's doubled corners into one apex vertex.
     contour = weld_convex_tips(contour, rt, ink_left, debug);
+    note(&mut ledger, "weld_convex_tips", &contour);
 
     // Approximate "touched" as every Corner joint: rescue-worthy walls
     // end at hard corners; organic misfits (which rescue must not touch)
@@ -174,22 +180,27 @@ pub(super) fn refine_contour(
 
     // Pass 5: merge fitter-created joints where one cubic suffices.
     contour = merge_pass(contour, rt, ink_left, debug);
+    note(&mut ledger, "merge_pass", &contour);
 
     // Pass 6: polish handle lengths of every remaining cubic.
     contour = polish_pass(contour, rt, ink_left, &touched, debug);
+    note(&mut ledger, "polish_pass", &contour);
 
     // Pass 7: re-even lopsided handles against the raster.
     contour = rebalance_pass(contour, rt, ink_left, debug);
+    note(&mut ledger, "rebalance_pass", &contour);
 
     // Pass 8: slide a line↔curve boundary back out of a line that
     // swallowed the curve's tail. After the handle passes: the tell (a
     // degenerate joint-side handle) only manifests once polish has run,
     // and the slide re-optimizes the curve itself.
     contour = slide_pass(contour, rt, ink_left, debug);
+    note(&mut ledger, "slide_pass", &contour);
 
     // Pass 9: verify coverage; sustained buried/floating drift triggers a
     // re-fit with angular freedom on corner-anchored handle ends.
     contour = verify_coverage(contour, rt, ink_left, debug);
+    note(&mut ledger, "verify_coverage", &contour);
 
     contour
 }

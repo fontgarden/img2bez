@@ -251,6 +251,32 @@ pub fn trace_contour(
     soft_source: bool,
     raster: Option<&super::refine::RasterTarget>,
 ) -> BezPath {
+    trace_contour_recorded(
+        contour,
+        accuracy,
+        smoothing,
+        corner_deg,
+        corner_smear,
+        soft_source,
+        raster,
+        None,
+    )
+}
+
+/// [`trace_contour`] that also records the source deviation after every
+/// pass in `ledger` (see `super::oracle`). The ledger only reads the
+/// geometry; the returned path is the same with and without it.
+#[allow(clippy::too_many_arguments)] // trace_contour's options plus the ledger
+pub(super) fn trace_contour_recorded(
+    contour: &SubpixelContour,
+    accuracy: f64,
+    smoothing: f64,
+    corner_deg: f64,
+    corner_smear: bool,
+    soft_source: bool,
+    raster: Option<&super::refine::RasterTarget>,
+    mut ledger: Option<&mut super::oracle::ContourLedger>,
+) -> BezPath {
     let plan = match plan_contour(
         contour,
         smoothing,
@@ -259,14 +285,28 @@ pub fn trace_contour(
         soft_source,
         raster,
     ) {
-        PlanOutcome::TooSmall => return polyline_path(&contour.points),
+        PlanOutcome::TooSmall => {
+            let path = polyline_path(&contour.points);
+            if let Some(l) = ledger.as_mut() {
+                l.record_path("polyline", &path, false);
+            }
+            return path;
+        }
         PlanOutcome::NoSplits { smoothed } => {
             // Degenerate: fit the whole closed loop.
-            return fit_samples_closed(&smoothed, accuracy);
+            let path = fit_samples_closed(&smoothed, accuracy);
+            if let Some(l) = ledger.as_mut() {
+                l.record_target(&smoothed, &[]);
+                l.record_path("fit_closed", &path, false);
+            }
+            return path;
         }
         PlanOutcome::Plan(plan) => plan,
     };
     let n = plan.smoothed.len();
+    if let Some(l) = ledger.as_mut() {
+        l.record_target(&plan.smoothed, &plan.splits);
+    }
 
     // Raster refinement runs after G1 alignment (handle directions final)
     // but before G2 harmonization (style keeps the last word).
@@ -277,7 +317,9 @@ pub fn trace_contour(
         n,
         accuracy,
     );
+    note(&mut ledger, "fit_sections", &fitted);
     let fitted = merge_collinear_lines(fitted);
+    note(&mut ledger, "merge_collinear_lines", &fitted);
     let round_points: Vec<Point> = plan
         .rounds
         .iter()
@@ -287,19 +329,38 @@ pub fn trace_contour(
         })
         .collect();
     let fitted = collapse_corner_slivers(fitted, &round_points);
+    note(&mut ledger, "collapse_corner_slivers", &fitted);
     let fitted = collapse_micro_lines(fitted);
+    note(&mut ledger, "collapse_micro_lines", &fitted);
     let fitted = tame_short_cubic_handles(fitted);
+    note(&mut ledger, "tame_short_cubic_handles", &fitted);
     let fitted = smooth_joins(fitted);
+    note(&mut ledger, "smooth_joins", &fitted);
     let fitted = match raster {
-        Some(rt) => super::refine::refine_contour(fitted, rt),
+        Some(rt) => {
+            super::refine::refine_contour(fitted, rt, ledger.as_deref_mut())
+        }
         None => fitted,
     };
     let fitted = harmonize(fitted);
+    note(&mut ledger, "harmonize", &fitted);
     let fitted = cap_handle_reach(
         fitted,
         Some((&plan.smoothed, accuracy * CONSTRAINED_FIT_TOLERANCE_FACTOR)),
     );
+    note(&mut ledger, "cap_handle_reach", &fitted);
     contour_to_bezpath(&fitted)
+}
+
+/// Record `contour` after `pass` when a ledger is present.
+pub(super) fn note(
+    ledger: &mut Option<&mut super::oracle::ContourLedger>,
+    pass: &'static str,
+    contour: &FittedContour,
+) {
+    if let Some(l) = ledger.as_mut() {
+        l.record_fitted(pass, contour);
+    }
 }
 
 /// The structure plan for one contour — every structural decision the

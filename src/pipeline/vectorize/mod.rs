@@ -10,6 +10,7 @@
 pub(crate) mod boundary;
 pub mod fit;
 pub mod joint;
+pub(crate) mod oracle;
 pub mod refine;
 pub mod subpixel;
 
@@ -79,6 +80,19 @@ pub fn trace_subpixel(
     threshold: u8,
     config: &TraceOptions,
 ) -> Vec<BezPath> {
+    trace_subpixel_recorded(gray, threshold, config, false).0
+}
+
+/// [`trace_subpixel`] that, with `measure`, also returns one
+/// [`oracle::ContourLedger`] per path (same order) with the source
+/// deviation after every fit and refine pass. The paths do not depend on
+/// `measure`.
+pub(crate) fn trace_subpixel_recorded(
+    gray: &GrayImage,
+    threshold: u8,
+    config: &TraceOptions,
+    measure: bool,
+) -> (Vec<BezPath>, Option<Vec<oracle::ContourLedger>>) {
     let (_image_width, image_height) = gray.dimensions();
     let height = image_height as f64;
     let scale = config.em_height / height;
@@ -91,7 +105,13 @@ pub fn trace_subpixel(
         .refine_raster
         .then(|| refine::RasterTarget::new(gray, config.invert, 1.0 / scale));
 
-    fit_contours(&contours, image_height, config, raster.as_ref())
+    fit_contours_recorded(
+        &contours,
+        image_height,
+        config,
+        raster.as_ref(),
+        measure,
+    )
 }
 
 /// Fit contours (from any source: image extraction or a signed field)
@@ -103,6 +123,18 @@ pub(crate) fn fit_contours(
     config: &TraceOptions,
     raster: Option<&refine::RasterTarget>,
 ) -> Vec<BezPath> {
+    fit_contours_recorded(contours, image_height, config, raster, false).0
+}
+
+/// [`fit_contours`] with optional deviation ledgers (see
+/// [`trace_subpixel_recorded`]). SmoothG2 returns no ledgers.
+fn fit_contours_recorded(
+    contours: &[subpixel::SubpixelContour],
+    image_height: u32,
+    config: &TraceOptions,
+    raster: Option<&refine::RasterTarget>,
+    measure: bool,
+) -> (Vec<BezPath>, Option<Vec<oracle::ContourLedger>>) {
     let height = image_height as f64;
     let scale = config.em_height / height;
     // SmoothG2 is realized here, not as a post-pass: a C2 spline is
@@ -118,7 +150,7 @@ pub(crate) fn fit_contours(
         let sigma = (config.smoothing * 2.0).max(0.0);
         let spacing = (accuracy_px * 4.0).max(3.0).max(sigma * 1.5);
         let transform = Affine::scale(scale);
-        return contours
+        let paths = contours
             .iter()
             .filter_map(|c| {
                 let mut p = spline_g2_contour(&c.points, spacing, sigma)?;
@@ -126,6 +158,7 @@ pub(crate) fn fit_contours(
                 Some(p)
             })
             .collect();
+        return (paths, None);
     }
     // Fitting accuracy in pixels: type quality favors minimal points over
     // pixel-perfect tracking, so allow a couple of pixels of deviation.
@@ -133,11 +166,11 @@ pub(crate) fn fit_contours(
     // Scale only — neutral em space, no baseline shift.
     let transform = Affine::scale(scale);
 
-    #[cfg(feature = "parallel")]
-    let paths: Vec<BezPath> = contours
-        .par_iter()
-        .map(|c| {
-            let mut p = fit::trace_contour(
+    let trace = |c: &subpixel::SubpixelContour| {
+        let mut ledger =
+            measure.then(|| oracle::ContourLedger::new(&c.points, scale));
+        let mut p = match ledger.as_mut() {
+            Some(l) => fit::trace_contour_recorded(
                 c,
                 accuracy,
                 config.smoothing,
@@ -145,31 +178,36 @@ pub(crate) fn fit_contours(
                 config.corner_smear,
                 config.soft_source,
                 raster,
-            );
-            p.apply_affine(transform);
-            p
-        })
-        .collect();
+                Some(l),
+            ),
+            None => fit::trace_contour(
+                c,
+                accuracy,
+                config.smoothing,
+                config.corner_threshold_deg,
+                config.corner_smear,
+                config.soft_source,
+                raster,
+            ),
+        };
+        p.apply_affine(transform);
+        (p, ledger)
+    };
+
+    #[cfg(feature = "parallel")]
+    let (paths, ledgers): (
+        Vec<BezPath>,
+        Vec<Option<oracle::ContourLedger>>,
+    ) = contours.par_iter().map(trace).unzip();
 
     #[cfg(not(feature = "parallel"))]
-    let paths: Vec<BezPath> = contours
-        .iter()
-        .map(|c| {
-            let mut p = fit::trace_contour(
-                c,
-                accuracy,
-                config.smoothing,
-                config.corner_threshold_deg,
-                config.corner_smear,
-                config.soft_source,
-                raster,
-            );
-            p.apply_affine(transform);
-            p
-        })
-        .collect();
+    let (paths, ledgers): (
+        Vec<BezPath>,
+        Vec<Option<oracle::ContourLedger>>,
+    ) = contours.iter().map(trace).unzip();
 
-    paths
+    let ledgers = measure.then(|| ledgers.into_iter().flatten().collect());
+    (paths, ledgers)
 }
 
 /// Resample a closed polyline at uniform arc-length `spacing` and fit
