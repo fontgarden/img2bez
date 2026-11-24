@@ -14,30 +14,26 @@ mod site_v1 {
     include!("site_v1.rs");
 }
 
-/// Corner keep/drop head. `IMG2BEZ_CORNER_HEAD=1` enables it inside
+/// Corner keep/drop head. [`set_corner_head`] enables it inside
 /// `detect_corners`, refining only candidates past the minimal central turn
 /// — the training distribution; it must not judge candidates below it.
 pub(crate) fn corner_head_enabled() -> bool {
     match FORCE.load(std::sync::atomic::Ordering::Relaxed) {
         1 => false,
         2 => true,
-        _ => {
-            static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            *ON.get_or_init(|| {
-                std::env::var("IMG2BEZ_CORNER_HEAD").is_ok_and(|v| v != "0")
-            })
-        }
+        _ => false,
     }
 }
 
-/// 0 = follow the env var, 1 = forced off, 2 = forced on.
+/// 0 = not set (off), 1 = off, 2 = on.
 static FORCE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 /// Programmatic override for hosts without an environment (wasm demos).
 /// **Process-global**: applies to every trace on every thread until changed;
 /// concurrent callers cannot use different values (per-call option planned
-/// for 0.2). `None` restores env-var behavior. Experimental A/B API; may
+/// for 0.2). `None` restores the default (off). Experimental A/B API; may
 /// change or vanish.
+#[doc(hidden)]
 pub fn set_corner_head(enabled: Option<bool>) {
     FORCE.store(
         match enabled {
@@ -73,18 +69,13 @@ pub(crate) fn corner_score(features: &[f64; 7]) -> f64 {
 }
 
 /// Site head (5-class zone classifier: corner/corner2/bracket/point/smooth).
-/// `IMG2BEZ_SITE_HEAD=1` replaces the per-candidate corner gate with a
+/// When enabled by [`set_site_head`], replaces the per-candidate corner gate with a
 /// per-zone decision in `detect_corners`.
 pub(crate) fn site_head_enabled() -> bool {
     match SITE_FORCE.load(std::sync::atomic::Ordering::Relaxed) {
         1 => false,
         2 => true,
-        _ => {
-            static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            *ON.get_or_init(|| {
-                std::env::var("IMG2BEZ_SITE_HEAD").is_ok_and(|v| v != "0")
-            })
-        }
+        _ => false,
     }
 }
 
@@ -94,8 +85,9 @@ static SITE_FORCE: std::sync::atomic::AtomicU8 =
 /// Programmatic override for hosts without an environment (wasm demos).
 /// **Process-global**: applies to every trace on every thread until changed;
 /// concurrent callers cannot use different values (per-call option planned
-/// for 0.2). `None` restores env-var behavior. Experimental, like
+/// for 0.2). `None` restores the default (off). Experimental, like
 /// [`set_corner_head`](crate::set_corner_head).
+#[doc(hidden)]
 pub fn set_site_head(enabled: Option<bool>) {
     SITE_FORCE.store(
         match enabled {

@@ -11,10 +11,9 @@
 //!
 //! Tracing is deterministic: the same image bytes and options always
 //! produce the same outline, down to byte-identical GLIF output. The
-//! learned decision heads (tiny embedded tree ensembles at a few pipeline
-//! gates) are opt-in via [`set_corner_head`] / [`set_site_head`] (or the
-//! `IMG2BEZ_CORNER_HEAD` / `IMG2BEZ_SITE_HEAD` env vars) and equally
-//! deterministic; the default pipeline is fully procedural.
+//! library does not read the environment to choose an outline, with one
+//! exception for development: `IMG2BEZ_DEBUG_NO_CLEANUP` skips the cleanup
+//! stage. The outline for a given image can change between 0.x releases.
 //!
 //! # Example
 //!
@@ -45,8 +44,7 @@
 //! `IMG2BEZ_DEBUG_FLATS` (junction-flat decisions),
 //! `IMG2BEZ_DEBUG_NO_CLEANUP` (skip all post-processing),
 //! `IMG2BEZ_DEBUG_PIXELDIFF` (save a 1:1 pixel diff image),
-//! `IMG2BEZ_DEBUG_JOINT` / `IMG2BEZ_DEBUG_JOINT_EXTREMA` (joint masters),
-//! `IMG2BEZ_PHOTO_FAIR_DEV` (photo fairing-threshold override).
+//! `IMG2BEZ_DEBUG_JOINT` / `IMG2BEZ_DEBUG_JOINT_EXTREMA` (joint masters).
 //!
 //! Two logging variables cause **file writes** when set:
 //! `IMG2BEZ_LOG_DECISIONS=<path>` appends a JSONL record of each internal

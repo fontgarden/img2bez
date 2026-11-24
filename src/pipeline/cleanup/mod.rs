@@ -62,12 +62,7 @@ pub fn process(paths: &[BezPath], config: &TraceOptions) -> Vec<BezPath> {
     );
 
     let fair_dev = if config.profile == crate::model::config::Profile::Photo {
-        // IMG2BEZ_PHOTO_FAIR_DEV overrides the default for offline tuning
-        // (no-op in wasm, where env vars are unavailable).
-        std::env::var("IMG2BEZ_PHOTO_FAIR_DEV")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(PHOTO_FAIR_DEV)
+        PHOTO_FAIR_DEV
     } else {
         simplify::KEEP_ALL_EXTREMA
     };

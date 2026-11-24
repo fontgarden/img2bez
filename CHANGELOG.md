@@ -30,5 +30,7 @@ The first release on crates.io.
 
 - A write to an existing UFO changes only the `.glif` file of the glyph and, for a new glyph, `glyphs/contents.plist`.
 - When a write replaces a glyph, the anchors, guidelines, lib, and note of the glyph stay. The contours, components, and advance change.
-- The learned decision heads are off by default.
+- The learned decision heads are off by default. The `img2bez` command enables them with `IMG2BEZ_CORNER_HEAD=1` and `IMG2BEZ_SITE_HEAD=1`. The library does not read these variables.
+- `TraceOptions::default()` is equal to `TraceOptions::for_profile(Profile::Wild)`, the options that the command uses.
+- The outline for a given image can change between 0.x releases.
 - The `experimental-refit` feature is not stable and is not part of the documented API.

@@ -26,7 +26,7 @@ required-features = ["cli"]
 
 [dependencies]
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp"] }
-imageproc = { version = "0.25", default-features = false }
+imageproc = { version = "0.25", default-features = false, optional = true }
 kurbo = "0.13"
 rayon = { version = "1.10", optional = true }
 serde = { version = "1", features = ["derive"] }
@@ -55,7 +55,7 @@ default = ["cli", "ufo", "parallel", "render"]
 ufo = ["dep:norad", "dep:plist"]
 cli = ["dep:clap", "dep:serde_json", "ufo", "render"]
 parallel = ["dep:rayon"]
-render = ["dep:tiny-skia", "dep:png"]
+render = ["dep:tiny-skia", "dep:png", "dep:imageproc"]
 # Master-compatibility refit (move an existing outline onto a raster of another
 # weight). Experimental and off by default — it distorts some glyphs and has no
 # regression tests yet; opt in explicitly.

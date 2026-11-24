@@ -205,7 +205,8 @@ pub struct TraceOptions {
     pub invert: bool,
 
     // -- Contour stage --
-    /// Minimum contour area in pixels (filter speckles).
+    /// Minimum contour area in font units squared, measured after the
+    /// image is scaled to `em_height`. Smaller contours are removed.
     pub min_contour_area: f64,
 
     /// Right-to-left start points: contours start at their bottom-RIGHT
@@ -266,11 +267,8 @@ pub struct TraceOptions {
     /// correction). The result is self-labeling: a point on `grid` but off
     /// `structure_grid` can only be a deliberate correction.
     ///
-    /// TODO: first-pass heuristic — a fixed distance tolerance of one `grid`
-    /// step. Review and tune against real traced projects before trusting the
-    /// structure/correction split. A human places corrections by design
-    /// intent; this places them by distance to the structure grid, which is a
-    /// crude proxy and will misclassify some points.
+    /// Experimental: the split uses a fixed distance of one `grid` step,
+    /// and the rule can change in a later release.
     pub structure_grid: i32,
     /// Whether to correct contour direction (CCW outer, CW counter).
     pub fix_direction: bool,
@@ -374,7 +372,9 @@ impl Default for TraceOptions {
             threshold: ThresholdMethod::Otsu,
             invert: false,
             min_contour_area: 100.0, // ~10×10 px: filters dust/noise
-            fit_accuracy: 2.0,
+            // The same value as `for_profile(Profile::Wild)`, the profile
+            // that the CLI, the wasm bindings and the MCP server use.
+            fit_accuracy: Profile::Wild.fit_accuracy(),
             em_height: 1088.0,
             grid: 2,
             structure_grid: 0,

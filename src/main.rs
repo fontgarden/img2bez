@@ -1240,6 +1240,16 @@ fn main() -> std::process::ExitCode {
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
 
+    // The learned decision heads are opt-in. The library does not read the
+    // environment, so the command reads the two variables here.
+    let enabled = |name: &str| std::env::var(name).is_ok_and(|v| v != "0");
+    if enabled("IMG2BEZ_CORNER_HEAD") {
+        img2bez::set_corner_head(Some(true));
+    }
+    if enabled("IMG2BEZ_SITE_HEAD") {
+        img2bez::set_site_head(Some(true));
+    }
+
     // Subcommands take over the whole run.
     if let Some(command) = &cli.command {
         return match command {

@@ -194,12 +194,11 @@ Prefix a command with `VAR=1` for a single run, e.g.
 | `IMG2BEZ_DEBUG_NO_CLEANUP` | Skip all post-processing |
 | `IMG2BEZ_DEBUG_PIXELDIFF` | Save a 1:1 pixel diff image |
 | `IMG2BEZ_DEBUG_JOINT` / `_JOINT_EXTREMA` | Joint masters decisions |
-| `IMG2BEZ_PHOTO_FAIR_DEV` | Photo-profile fairing threshold override |
 | `IMG2BEZ_LOG` / `IMG2BEZ_LOG_DECISIONS` | Append JSONL trace/decision logs to a path (**causes file writes**) |
 
-`IMG2BEZ_CORNER_HEAD=1` / `IMG2BEZ_SITE_HEAD=1` are opt-ins, not debug
-switches: they enable the learned heads (the default pipeline is fully
-procedural).
+`IMG2BEZ_CORNER_HEAD=1` and `IMG2BEZ_SITE_HEAD=1` are not debug variables.
+They enable the learned heads in the `img2bez` command. The library does
+not read them.
 
 </details>
 
