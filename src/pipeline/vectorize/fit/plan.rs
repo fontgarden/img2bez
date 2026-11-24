@@ -66,8 +66,8 @@ pub(in crate::pipeline::vectorize) fn plan_contour(
         detect_corners(&turns, &smoothed, n, corner_deg, sigma, corner_smear);
     // Soft photographic sources keep their tight ink rounds smooth: the
     // rounding is wear, not a designed vertex.
-    let brackets = if soft_source {
-        Vec::new()
+    let (brackets, rounds) = if soft_source {
+        (Vec::new(), Vec::new())
     } else {
         detect_round_corner_brackets(
             &turns, &smoothed, &corners, n, corner_deg, sigma, raster,
@@ -134,6 +134,13 @@ pub(in crate::pipeline::vectorize) fn plan_contour(
         extra.extend(find_extrema(&smoothed, &turns, start, len, n));
         extra.extend(find_inflections(&turns, &smoothed, start, len, n));
     }
+    // An extremum on a designed round marks the round as a corner split
+    // would, so it keeps the corner standoff against other extrema.
+    let in_round = |i: usize| {
+        rounds
+            .iter()
+            .any(|&(a, b)| (i + n - a) % n <= (b + n - a) % n)
+    };
     for s in extra {
         let clear = !splits.iter().any(|q| {
             let d = (s.idx + n - q.idx) % n;
@@ -148,7 +155,7 @@ pub(in crate::pipeline::vectorize) fn plan_contour(
                 (
                     SplitKind::ExtremumX | SplitKind::ExtremumY,
                     SplitKind::ExtremumX | SplitKind::ExtremumY,
-                ) => EXTREMUM_STANDOFF
+                ) if !in_round(s.idx) && !in_round(q.idx) => EXTREMUM_STANDOFF
                     .max((n as f64 * EXTREMUM_SPACING_FRAC) as usize),
                 _ => EXTREMUM_STANDOFF,
             };
@@ -159,6 +166,7 @@ pub(in crate::pipeline::vectorize) fn plan_contour(
         }
     }
     splits.sort_by_key(|s| s.idx);
+    anchor_rounds(&mut splits, &rounds, &turns, n);
 
     if std::env::var("IMG2BEZ_DEBUG_FIT").is_ok() {
         let mean_turn = turns.iter().map(|t| t.abs()).sum::<f64>() / n as f64;
@@ -194,7 +202,61 @@ pub(in crate::pipeline::vectorize) fn plan_contour(
         smoothed,
         splits,
         line_sections,
+        rounds,
     })
+}
+
+/// A designed round has no corner split, so the fitter carries its turn
+/// inside a curve piece. A cubic can hold a round together with a flank
+/// that bends the same way. When the flank bends the other way, the piece
+/// holds an inflection as well: the cubic cuts the round short, and
+/// refinement can merge the piece across the next inflection split because
+/// the convex turn of the round outweighs the concave flank. When one
+/// piece holds a whole round, split it at each end of the round where the
+/// flank within the inflection reach turns against the round.
+fn anchor_rounds(
+    splits: &mut Vec<Split>,
+    rounds: &[(usize, usize)],
+    turns: &[f64],
+    n: usize,
+) {
+    if splits.is_empty() {
+        return;
+    }
+    let turn_sum = |from: usize, len: usize| -> f64 {
+        (0..len).map(|k| turns[(from + k) % n]).sum()
+    };
+    let min_turn = INFLECTION_MIN_SIDE_TURN_DEG.to_radians();
+    let mut added = Vec::new();
+    for &(start, end) in rounds {
+        // The splits on either side of `start`.
+        let after = splits.iter().position(|s| s.idx > start).unwrap_or(0);
+        let next = splits[after].idx;
+        let prev = splits[(after + splits.len() - 1) % splits.len()].idx;
+        let to_end = (end + n - start) % n;
+        let to_next = (next + n - start) % n;
+        let from_prev = (start + n - prev) % n;
+        // A split inside the round already divides its turn.
+        if to_next <= to_end || (from_prev == 0 && splits.len() > 1) {
+            continue;
+        }
+        let round_turn = turn_sum(start, to_end + 1);
+        let lead_len = from_prev.saturating_sub(1).min(INFLECTION_REACH);
+        let lead_turn = turn_sum((start + n - lead_len) % n, lead_len);
+        let trail_len = (to_next - to_end - 1).min(INFLECTION_REACH);
+        let trail_turn = turn_sum((end + 1) % n, trail_len);
+        for (flank_turn, idx) in [(lead_turn, start), (trail_turn, end)] {
+            if flank_turn * round_turn < 0.0 && flank_turn.abs() >= min_turn {
+                added.push(Split {
+                    idx,
+                    kind: SplitKind::FitterJoint,
+                });
+            }
+        }
+    }
+    splits.extend(added);
+    splits.sort_by_key(|s| s.idx);
+    splits.dedup_by_key(|s| s.idx);
 }
 
 // ── Stage 1: resampling and smoothing ────────────────────────────────

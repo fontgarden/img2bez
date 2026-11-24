@@ -65,8 +65,13 @@ pub(super) fn merge_collinear_lines(
 
 /// Replace a tiny curve squeezed between two lines with their sharp
 /// intersection: rasterization rounds sharp corners by a few pixels, and
-/// the source design has a corner there.
-pub(super) fn collapse_corner_slivers(contour: FittedContour) -> FittedContour {
+/// the source design has a corner there. A curve that passes through one
+/// of `rounds` (the midpoints of zones that corner detection read as
+/// designed rounds) stays a curve.
+pub(super) fn collapse_corner_slivers(
+    contour: FittedContour,
+    rounds: &[Point],
+) -> FittedContour {
     let n = contour.segs.len();
     if n < 3 {
         return contour;
@@ -86,6 +91,31 @@ pub(super) fn collapse_corner_slivers(contour: FittedContour) -> FittedContour {
         }
         let chord = (contour.segs[i][3] - contour.segs[i][0]).hypot();
         if chord > CORNER_SLIVER_MAX_CHORD {
+            continue;
+        }
+        // The control polygon's bounding box holds the curve; a round's
+        // midpoint inside it (with one pixel of fit tolerance) means the
+        // curve draws that round.
+        let seg = &contour.segs[i];
+        let (lo, hi) = seg.iter().fold(
+            (
+                Point::new(f64::MAX, f64::MAX),
+                Point::new(f64::MIN, f64::MIN),
+            ),
+            |(lo, hi), p| {
+                (
+                    Point::new(lo.x.min(p.x), lo.y.min(p.y)),
+                    Point::new(hi.x.max(p.x), hi.y.max(p.y)),
+                )
+            },
+        );
+        let holds_round = rounds.iter().any(|r| {
+            r.x >= lo.x - 1.0
+                && r.x <= hi.x + 1.0
+                && r.y >= lo.y - 1.0
+                && r.y <= hi.y + 1.0
+        });
+        if holds_round {
             continue;
         }
         // A line shorter than the free-standing minimum with no corner at

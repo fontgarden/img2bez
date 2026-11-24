@@ -28,9 +28,15 @@ const BRACKET_CAND_MERGE_GAP: usize = 12;
 /// tight: a noise spike borrows a bowl's turn but implies a large radius
 /// (~30px+), a real dot vertex or counter cusp reads under ~14px.
 const BRACKET_MAX_RADIUS_PX: f64 = 18.0;
+/// A zone reads as a designed round, not a blurred vertex, when the ink
+/// coverage where its flank tangents meet is under this fraction of the
+/// coverage a blurred sharp vertex of the same angle leaves there.
+const BRACKET_APEX_COVERAGE_FRAC: f64 = 0.5;
 
 /// Detect tight-vertex zones the concentration gate missed and emit one
-/// corner split at each zone's turn-weighted apex.
+/// corner split at each zone's turn-weighted apex. Also returns the
+/// zones that read as designed rounds, as `(start, end)` sample ranges
+/// that include the smoothing tails, which get no corner.
 pub(super) fn detect_round_corner_brackets(
     turns: &[f64],
     smoothed: &[(f64, f64)],
@@ -39,7 +45,7 @@ pub(super) fn detect_round_corner_brackets(
     corner_deg: f64,
     sigma: f64,
     raster: Option<&crate::pipeline::vectorize::refine::RasterTarget>,
-) -> Vec<Split> {
+) -> (Vec<Split>, Vec<(usize, usize)>) {
     let central_min = corner_deg.to_radians();
     let c_half = 1usize.max((sigma / 1.2).round() as usize);
     let half = CORNER_WINDOW.max((3.0 * sigma).ceil() as usize);
@@ -62,13 +68,14 @@ pub(super) fn detect_round_corner_brackets(
         })
         .collect();
     if cands.is_empty() {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
     let debug = std::env::var("IMG2BEZ_DEBUG_CORNERS").is_ok();
     // Convex features turn the same way as the contour's net 360; convex
     // tight vertices are always pointed, concave ones differ by style.
     let net: f64 = turns.iter().sum();
     let mut out = Vec::new();
+    let mut rounds = Vec::new();
     let mut zi = 0usize;
     while zi < cands.len() {
         let start = cands[zi];
@@ -114,21 +121,56 @@ pub(super) fn detect_round_corner_brackets(
                 None => (false, "no-raster".to_string()),
             }
         };
-        let qualifies = zone_len <= BRACKET_MAX_ZONE_SAMPLES
+        // A blurred vertex and a designed round both spread their turn
+        // over an arc. Any symmetric blur of a sharp vertex with interior
+        // angle `a` leaves coverage a / 360 degrees at the point where the
+        // flank tangents meet; a designed round leaves that point clear
+        // of ink once its radius exceeds the blur. A round also has to
+        // be larger than the corner window: the gap g between the apex
+        // and an arc of radius r turning by t is r * (1 / cos(t / 2) - 1),
+        // and a round under `half` samples cannot be told apart from a
+        // smoothed vertex or a small chamfer.
+        let apex = raster.and_then(|rt| {
+            tangent_apex(smoothed, start, end, half, n).map(|(ax, ay)| {
+                let gap = (start..=start + zone_len)
+                    .map(|k| {
+                        let (x, y) = smoothed[k % n];
+                        (x - ax).hypot(y - ay)
+                    })
+                    .fold(f64::INFINITY, f64::min);
+                (rt.coverage(ax, ay), gap)
+            })
+        });
+        let wedge_cov = (std::f64::consts::PI - total.abs()).max(0.0)
+            / std::f64::consts::TAU;
+        let secant = 1.0 / (total.abs() / 2.0).cos().max(1e-6);
+        let rounded = apex.is_some_and(|(cov, gap)| {
+            gap / (secant - 1.0).max(1e-6) >= half as f64
+                && cov < BRACKET_APEX_COVERAGE_FRAC * wedge_cov
+        });
+        let tight = zone_len <= BRACKET_MAX_ZONE_SAMPLES
             && total.abs() >= BRACKET_MIN_TOTAL_TURN_DEG.to_radians()
             && sign_ok
             && r_eff <= BRACKET_MAX_RADIUS_PX
             && total.signum() == net.signum()
             && base_ink;
+        let qualifies = tight && !rounded;
+        if tight && rounded {
+            // The round carries its turn over the zone and its smoothing
+            // tails, the same span that `total` sums.
+            rounds.push((cyc_sub(start, half, n), (end + half) % n));
+        }
         if debug {
             let (x, y) = smoothed[(start + zone_len / 2) % n];
             eprintln!(
-                "    bracket-zone at ({x:.1},{y:.1}) len={zone_len} total={:.1}° r={:.1}px sign_ok={} {} ink={} -> {}",
+                "    bracket-zone at ({x:.1},{y:.1}) len={zone_len} total={:.1}° r={:.1}px sign_ok={} {} ink={} apex(cov,gap)={:?} wedge={:.3} -> {}",
                 total.to_degrees(),
                 r_eff,
                 sign_ok,
                 probe_dbg,
                 base_ink,
+                apex,
+                wedge_cov,
                 if qualifies { "VERTEX" } else { "skip" }
             );
         }
@@ -163,7 +205,40 @@ pub(super) fn detect_round_corner_brackets(
         }
         zi = zj;
     }
-    out
+    (out, rounds)
+}
+
+/// Intersection of the two flank tangents of a turn zone `start..=end`:
+/// the incoming tangent runs through the samples `2 * half` and `half`
+/// before `start`, the outgoing one through the samples `half` and
+/// `2 * half` after `end`. `None` when the flanks are near parallel or
+/// the intersection lies behind either flank.
+fn tangent_apex(
+    smoothed: &[(f64, f64)],
+    start: usize,
+    end: usize,
+    half: usize,
+    n: usize,
+) -> Option<(f64, f64)> {
+    let a0 = smoothed[cyc_sub(start, 2 * half, n)];
+    let a1 = smoothed[cyc_sub(start, half, n)];
+    let b0 = smoothed[(end + half) % n];
+    let b1 = smoothed[(end + 2 * half) % n];
+    let d = (a1.0 - a0.0, a1.1 - a0.1);
+    let e = (b1.0 - b0.0, b1.1 - b0.1);
+    let cross = d.0 * e.1 - d.1 * e.0;
+    let norm = (d.0.hypot(d.1) * e.0.hypot(e.1)).max(1e-12);
+    if (cross / norm).abs() < 0.05 {
+        return None;
+    }
+    // a1 + t * d = b0 + s * e
+    let w = (b0.0 - a1.0, b0.1 - a1.1);
+    let t = (w.0 * e.1 - w.1 * e.0) / cross;
+    let s = (w.0 * d.1 - w.1 * d.0) / cross;
+    if t < 0.0 || s > 0.0 {
+        return None;
+    }
+    Some((a1.0 + t * d.0, a1.1 + t * d.1))
 }
 
 /// Count turn spikes ignoring the designed-corner gates: the NOISE probe
@@ -496,4 +571,115 @@ pub(super) fn detect_corners(
         }
     }
     keep
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{PlanOutcome, SplitKind, plan_contour};
+    use crate::pipeline::vectorize::refine::RasterTarget;
+    use crate::pipeline::vectorize::subpixel::extract_iso_contours;
+    use image::{GrayImage, Luma};
+
+    const W: u32 = 360;
+    const H: u32 = 240;
+    /// Tip of the test triangle, y-down image coordinates.
+    const TIP: (f64, f64) = (60.0, 120.0);
+
+    /// Signed distance to a triangle with its tip at `TIP`, an interior
+    /// angle of 50 degrees there, and a vertical base at x = 300;
+    /// negative inside.
+    fn triangle_distance(x: f64, y: f64) -> f64 {
+        let half = 25f64.to_radians();
+        let reach = 240.0;
+        let verts = [
+            TIP,
+            (TIP.0 + reach, TIP.1 - reach * half.tan()),
+            (TIP.0 + reach, TIP.1 + reach * half.tan()),
+        ];
+        let mut d = f64::INFINITY;
+        let mut inside = true;
+        for k in 0..3 {
+            let (ax, ay) = verts[k];
+            let (bx, by) = verts[(k + 1) % 3];
+            let (ex, ey) = (bx - ax, by - ay);
+            let (px, py) = (x - ax, y - ay);
+            let t = ((px * ex + py * ey) / (ex * ex + ey * ey)).clamp(0.0, 1.0);
+            d = d.min((px - t * ex).hypot(py - t * ey));
+            // Vertices run clockwise on screen: interior on the right.
+            if ex * py - ey * px < 0.0 {
+                inside = false;
+            }
+        }
+        if inside { -d } else { d }
+    }
+
+    /// Render ink where `inside(x, y)` with 4x4 supersampled coverage.
+    fn render(inside: impl Fn(f64, f64) -> bool) -> GrayImage {
+        GrayImage::from_fn(W, H, |x, y| {
+            let mut ink = 0u32;
+            for sy in 0..4 {
+                for sx in 0..4 {
+                    let px = x as f64 + (sx as f64 + 0.5) / 4.0;
+                    let py = y as f64 + (sy as f64 + 0.5) / 4.0;
+                    if inside(px, py) {
+                        ink += 1;
+                    }
+                }
+            }
+            Luma([255 - (ink * 255 / 16) as u8])
+        })
+    }
+
+    /// Corner splits of the planned contour within `radius` px of `TIP`.
+    fn corners_near_tip(img: &GrayImage, radius: f64) -> usize {
+        let raster = RasterTarget::new(img, false, 1.0);
+        let contours = extract_iso_contours(img, 127, false, 4.0);
+        assert_eq!(contours.len(), 1);
+        let PlanOutcome::Plan(plan) =
+            plan_contour(&contours[0], 1.0, 12.0, false, false, Some(&raster))
+        else {
+            panic!("triangle should produce a structure plan");
+        };
+        // Contour samples are y-up.
+        let tip = (TIP.0, H as f64 - TIP.1);
+        plan.splits
+            .iter()
+            .filter(|s| matches!(s.kind, SplitKind::Corner))
+            .filter(|s| {
+                let (x, y) = plan.smoothed[s.idx];
+                (x - tip.0).hypot(y - tip.1) <= radius
+            })
+            .count()
+    }
+
+    #[test]
+    fn rounded_acute_tip_keeps_no_vertex() {
+        // A 10 px round on a 50 degree tip: the flank tangents meet about
+        // 14 px outside the ink, so the design is a round, not a vertex.
+        let img = render(|x, y| triangle_distance(x, y) <= 10.0);
+        assert_eq!(corners_near_tip(&img, 30.0), 0);
+    }
+
+    #[test]
+    fn small_round_under_corner_window_keeps_vertex() {
+        // A 3 px round is smaller than the corner window: it reads as a
+        // softened vertex, as a small chamfer does.
+        let img = render(|x, y| triangle_distance(x, y) <= 3.0);
+        assert!(corners_near_tip(&img, 12.0) >= 1);
+    }
+
+    #[test]
+    fn sharp_acute_tip_keeps_vertex() {
+        let img = render(|x, y| triangle_distance(x, y) <= 0.0);
+        assert_eq!(corners_near_tip(&img, 10.0), 1);
+    }
+
+    #[test]
+    fn blurred_sharp_acute_tip_keeps_vertex() {
+        // Blur spreads the turn of a sharp tip over a round-like arc, but
+        // the tip keeps ink coverage where its flank tangents meet.
+        let img = render(|x, y| triangle_distance(x, y) <= 0.0);
+        let img = image::imageops::blur(&img, 3.0);
+        assert!(corners_near_tip(&img, 12.0) >= 1);
+    }
 }

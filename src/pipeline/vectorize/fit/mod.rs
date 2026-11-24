@@ -278,7 +278,15 @@ pub fn trace_contour(
         accuracy,
     );
     let fitted = merge_collinear_lines(fitted);
-    let fitted = collapse_corner_slivers(fitted);
+    let round_points: Vec<Point> = plan
+        .rounds
+        .iter()
+        .map(|&(a, b)| {
+            let (x, y) = plan.smoothed[(a + ((b + n - a) % n) / 2) % n];
+            Point::new(x, y)
+        })
+        .collect();
+    let fitted = collapse_corner_slivers(fitted, &round_points);
     let fitted = collapse_micro_lines(fitted);
     let fitted = tame_short_cubic_handles(fitted);
     let fitted = smooth_joins(fitted);
@@ -301,6 +309,8 @@ pub(super) struct ContourPlan {
     pub(super) smoothed: Vec<(f64, f64)>,
     pub(super) splits: Vec<Split>,
     pub(super) line_sections: Vec<(usize, usize)>,
+    /// Designed rounds that got no corner split, as sample ranges.
+    pub(super) rounds: Vec<(usize, usize)>,
 }
 
 pub(super) enum PlanOutcome {
