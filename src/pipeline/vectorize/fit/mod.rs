@@ -16,6 +16,7 @@ mod corners;
 mod fallback;
 mod finish;
 mod plan;
+mod reconstruct;
 mod runs;
 mod sections;
 
@@ -23,8 +24,11 @@ pub(super) use finish::{
     cap_handle_reach, harmonize, smooth_joins, tame_short_cubic_handles,
 };
 pub(super) use plan::{plan_contour, vertex_turns};
+pub(super) use reconstruct::{
+    CornerFit, GAUSSIAN_SUPPORT_SIGMAS, Rounding, reconstruct_corners,
+};
 pub(super) use sections::{
-    constrained_cubic_fit, constrained_end_tangent, fit_split_at_inflection,
+    constrained_cubic_fit, fit_split_at_inflection, section_fit_input,
 };
 
 use fallback::fit_open_samples;
@@ -172,12 +176,6 @@ const HARMONIZE_MAX_SHIFT: f64 = 2.0;
 /// wherever the shape allows.
 const FREE_DIR_AXIS_SNAP_DEG: f64 = 15.0;
 
-/// Tighter snap band for corner tangents: the rounding zone biases
-/// shallow diagonals toward the axis (axis corners read 3-11 degrees off,
-/// designed diagonals ~13); in the band up to FREE_DIR_AXIS_SNAP_DEG the
-/// bias-free direction beyond the rounding zone decides.
-const CORNER_AXIS_SNAP_DEG: f64 = 12.0;
-
 // Post-fit cleanup.
 
 /// A curve between two lines shorter than this chord (px) is a
@@ -261,12 +259,16 @@ pub fn trace_contour(
         corner_smear,
         soft_source,
         raster,
+        raster
+            .map_or(0.0, |rt| rt.edge_softness(std::slice::from_ref(contour))),
         &mut PassDriver::unsourced(),
     )
 }
 
 /// Trace one sub-pixel contour into a type-quality BezPath (px space).
 /// `raster` enables the optional raster-loss refinement; `None` skips it.
+/// `edge_softness` is the measured edge softness of the source raster (px,
+/// see `reconstruct`); 0 for a boundary that is exact.
 /// Every pass after section fitting runs through `driver` (see
 /// `super::driver`).
 #[allow(clippy::too_many_arguments)] // the trace options plus the driver
@@ -278,6 +280,7 @@ pub(super) fn trace_contour_driven(
     corner_smear: bool,
     soft_source: bool,
     raster: Option<&super::refine::RasterTarget>,
+    edge_softness: f64,
     driver: &mut PassDriver,
 ) -> BezPath {
     let plan = match plan_contour(
@@ -287,6 +290,7 @@ pub(super) fn trace_contour_driven(
         corner_smear,
         soft_source,
         raster,
+        edge_softness,
     ) {
         PlanOutcome::TooSmall => {
             let path = polyline_path(&contour.points);
@@ -307,13 +311,7 @@ pub(super) fn trace_contour_driven(
 
     // Raster refinement runs after G1 alignment (handle directions final)
     // but before G2 harmonization (style keeps the last word).
-    let fitted = fit_sections(
-        &plan.smoothed,
-        &plan.splits,
-        &plan.line_sections,
-        n,
-        accuracy,
-    );
+    let fitted = fit_sections(&plan, accuracy);
     driver.enter("fit_sections", &fitted);
     let fitted = driver.fitted(
         "merge_collinear_lines",
@@ -373,6 +371,11 @@ pub(super) fn trace_contour_driven(
 /// structure once across a master set.
 pub(super) struct ContourPlan {
     pub(super) smoothed: Vec<(f64, f64)>,
+    /// The resampled boundary before smoothing; sample `i` is the source
+    /// of `smoothed[i]`.
+    pub(super) boundary: Vec<(f64, f64)>,
+    /// The filters that round the corners of `smoothed` and `boundary`.
+    pub(super) rounding: Rounding,
     pub(super) splits: Vec<Split>,
     pub(super) line_sections: Vec<(usize, usize)>,
     /// Designed rounds that got no corner split, as sample ranges.

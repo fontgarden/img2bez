@@ -22,7 +22,7 @@ use std::sync::OnceLock;
 
 use kurbo::{BezPath, PathSeg, Point};
 
-use super::fit::{FittedContour, SplitKind};
+use super::fit::{FittedContour, GAUSSIAN_SUPPORT_SIGMAS, SplitKind};
 
 /// Maximum spacing (px) of the sample points on both curves.
 pub(super) const SAMPLE_STEP: f64 = 0.25;
@@ -37,6 +37,30 @@ const CORNER_WINDOW: usize = 3;
 /// A pass raised the contour's maximum deviation by more than this (px)
 /// when the stderr report marks it.
 const REPORT_INCREASE_PX: f64 = 0.5;
+
+/// Distance (px) from a sharp corner of the source to the iso-contour of
+/// its raster, for a raster with edge softness `edge_sigma` (the standard
+/// deviation, px, of the Gaussian that the ink edges are spread with) and
+/// a corner where the boundary turns by `turn` (radians).
+///
+/// The coverage of a blurred wedge is 0.5 on the bisector at a distance
+/// that has closed forms in three cases, with `t = tan(turn / 2)`:
+///
+/// * a small turn: the coverage at the vertex is `0.5 - turn / (2 pi)` and
+///   the coverage slope of a straight edge is `1 / (sigma sqrt(2 pi))`, so
+///   the distance is `sigma turn / sqrt(2 pi) = 0.80 sigma t`;
+/// * a right angle: `Phi(d / (sigma sqrt 2))^2 = 0.5`, so `0.77 sigma t`;
+/// * a narrow wedge: the wedge is a strip of width `2 d / t` there, with
+///   coverage 0.5 at the width `1.35 sigma`, so `0.67 sigma t`.
+///
+/// `sqrt(2 / pi) sigma t` (0.80) is an upper bound for all turns. A corner
+/// that retreats by more than the support of the kernel has no ink left
+/// to measure, so the distance is cut there.
+pub(super) fn corner_retreat(edge_sigma: f64, turn: f64) -> f64 {
+    let half = (turn.abs() / 2.0).min(std::f64::consts::FRAC_PI_2);
+    let slope = std::f64::consts::FRAC_2_PI.sqrt() * half.tan();
+    edge_sigma * slope.min(GAUSSIAN_SUPPORT_SIGMAS)
+}
 
 /// True when `IMG2BEZ_DEBUG_ORACLE` is set to a value other than `0`.
 /// Read once per process.

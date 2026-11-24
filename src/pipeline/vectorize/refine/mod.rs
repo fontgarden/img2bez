@@ -94,6 +94,38 @@ impl RasterTarget {
         }
     }
 
+    /// Edge softness of the raster (px): the standard deviation of the
+    /// Gaussian whose blurred edge has the coverage slope that the ink
+    /// edges of this image have. A Gaussian of deviation `s` spreads an
+    /// edge with the slope `1 / (s sqrt(2 pi))` at its middle, so the
+    /// softness is `1 / (slope sqrt(2 pi))`. The slope is the median,
+    /// over the points of `contours`, of the coverage difference across
+    /// one pixel at the point. Anti-aliasing, blur, resampling and the
+    /// bilinear reading of the pixels all count; 0 without contours.
+    pub(crate) fn edge_softness(
+        &self,
+        contours: &[super::subpixel::SubpixelContour],
+    ) -> f64 {
+        let mut slopes: Vec<f64> = contours
+            .iter()
+            .flat_map(|c| c.points.iter())
+            .map(|&(x, y)| {
+                let dx = self.coverage(x + 0.5, y) - self.coverage(x - 0.5, y);
+                let dy = self.coverage(x, y + 0.5) - self.coverage(x, y - 0.5);
+                dx.hypot(dy)
+            })
+            .collect();
+        if slopes.is_empty() {
+            return 0.0;
+        }
+        let mid = slopes.len() / 2;
+        let (_, slope, _) = slopes.select_nth_unstable_by(mid, f64::total_cmp);
+        if *slope <= 1e-9 {
+            return 0.0;
+        }
+        1.0 / (*slope * std::f64::consts::TAU.sqrt())
+    }
+
     /// Bilinear coverage at a y-up point (pixel centers at integer + 0.5).
     pub(super) fn coverage(&self, x: f64, y_up: f64) -> f64 {
         let u = x - 0.5;

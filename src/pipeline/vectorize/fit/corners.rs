@@ -635,9 +635,15 @@ mod tests {
         let raster = RasterTarget::new(img, false, 1.0);
         let contours = extract_iso_contours(img, 127, false, 4.0);
         assert_eq!(contours.len(), 1);
-        let PlanOutcome::Plan(plan) =
-            plan_contour(&contours[0], 1.0, 12.0, false, false, Some(&raster))
-        else {
+        let PlanOutcome::Plan(plan) = plan_contour(
+            &contours[0],
+            1.0,
+            12.0,
+            false,
+            false,
+            Some(&raster),
+            0.0,
+        ) else {
             panic!("triangle should produce a structure plan");
         };
         // Contour samples are y-up.

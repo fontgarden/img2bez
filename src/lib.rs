@@ -267,7 +267,7 @@ pub fn trace_sdf(
     // of a signed field run without drivers: `cleanup_max_deviation` is
     // the cleanup budget of this entry point (tests/field_cleanup.rs).
     let (curves, _drivers) = pipeline::vectorize::fit_contours(
-        &contours, vh as u32, opts, None, false,
+        &contours, vh as u32, opts, None, 0.0, false,
     );
     let mut outline = pipeline::preprocess::finish_trace(
         curves,
