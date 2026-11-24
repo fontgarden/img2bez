@@ -295,57 +295,141 @@ fn poly_turn(poly: &[Point]) -> f64 {
 /// misclassifies points in the vertex's outer cone, so the sign comes
 /// from the angle-bisecting pseudo-normal of the adjacent segments.
 fn signed_dist(p: Point, poly: &[Point]) -> f64 {
+    signed_dist_pruned(p, poly, None)
+}
+
+/// Windows per [`PolyBlocks`] bounding box.
+const BLOCK_WINDOWS: usize = 4;
+
+/// Bounding boxes over consecutive runs of [`BLOCK_WINDOWS`] polyline
+/// windows. [`signed_dist_pruned`] uses them to skip runs that cannot hold
+/// the nearest window. Build once per polyline, reuse for every query point.
+struct PolyBlocks {
+    /// `[x0, y0, x1, y1]` per block.
+    boxes: Vec<[f64; 4]>,
+}
+
+impl PolyBlocks {
+    fn new(poly: &[Point]) -> Self {
+        let windows = poly.len().saturating_sub(1);
+        let boxes = (0..windows)
+            .step_by(BLOCK_WINDOWS)
+            .map(|start| {
+                let end = (start + BLOCK_WINDOWS).min(windows);
+                let mut b = [
+                    f64::INFINITY,
+                    f64::INFINITY,
+                    f64::NEG_INFINITY,
+                    f64::NEG_INFINITY,
+                ];
+                for q in &poly[start..=end] {
+                    b[0] = b[0].min(q.x);
+                    b[1] = b[1].min(q.y);
+                    b[2] = b[2].max(q.x);
+                    b[3] = b[3].max(q.y);
+                }
+                b
+            })
+            .collect();
+        Self { boxes }
+    }
+
+    /// Squared distance from `p` to block `i`'s box: a lower bound on the
+    /// squared distance to every window in the block.
+    fn lower_bound(&self, i: usize, p: Point) -> f64 {
+        let b = &self.boxes[i];
+        let dx = (b[0] - p.x).max(p.x - b[2]).max(0.0);
+        let dy = (b[1] - p.y).max(p.y - b[3]).max(0.0);
+        dx * dx + dy * dy
+    }
+}
+
+/// [`signed_dist`] with optional block pruning. The result is identical
+/// with and without `blocks`: a block is skipped only when no window in it
+/// can be the first window at the minimum distance.
+fn signed_dist_pruned(
+    p: Point,
+    poly: &[Point],
+    blocks: Option<&PolyBlocks>,
+) -> f64 {
+    let windows = poly.len().saturating_sub(1);
+    let block = if blocks.is_some() {
+        BLOCK_WINDOWS
+    } else {
+        windows.max(1)
+    };
+    // Upper bound on the minimum squared distance: the nearest of the
+    // block-boundary vertices. The nearest window is at least this close.
+    let upper = if blocks.is_some() {
+        poly.iter()
+            .step_by(BLOCK_WINDOWS)
+            .chain(poly.last())
+            .map(|q| (p - *q).hypot2())
+            .fold(f64::INFINITY, f64::min)
+    } else {
+        f64::INFINITY
+    };
     let mut best_d2 = f64::INFINITY;
     let mut best_sign = 1.0;
-    for (j, w) in poly.windows(2).enumerate() {
-        let a = w[0];
-        let ab = w[1] - a;
-        let len2 = ab.dot(ab);
-        if len2 < 1e-18 {
-            continue;
-        }
-        let t = ((p - a).dot(ab) / len2).clamp(0.0, 1.0);
-        let proj = a + ab * t;
-        let d2 = (p - proj).hypot2();
-        if d2 >= best_d2 {
-            continue;
-        }
-        best_d2 = d2;
-        best_sign = if t <= 1e-9 || t >= 1.0 - 1e-9 {
-            let v = if t <= 1e-9 { j } else { j + 1 };
-            let mut pseudo = Vec2::ZERO;
-            // Walk outward past duplicate points (joint seams repeat the
-            // shared vertex).
-            let mut b = v;
-            while b > 0 {
-                b -= 1;
-                let dir = poly[v] - poly[b];
-                if dir.hypot() > 1e-9 {
-                    let dir = dir.normalize();
-                    pseudo += Vec2::new(-dir.y, dir.x);
-                    break;
-                }
+    for (bi, start) in (0..windows).step_by(block).enumerate() {
+        if let Some(blocks) = blocks {
+            // The margin keeps the bound conservative under rounding.
+            let lower = blocks.lower_bound(bi, p);
+            let lower = lower - 1e-9 * (1.0 + lower);
+            if lower > upper || lower >= best_d2 {
+                continue;
             }
-            let mut f = v;
-            while f + 1 < poly.len() {
-                f += 1;
-                let dir = poly[f] - poly[v];
-                if dir.hypot() > 1e-9 {
-                    let dir = dir.normalize();
-                    pseudo += Vec2::new(-dir.y, dir.x);
-                    break;
-                }
+        }
+        for j in start..(start + block).min(windows) {
+            let a = poly[j];
+            let ab = poly[j + 1] - a;
+            let len2 = ab.dot(ab);
+            if len2 < 1e-18 {
+                continue;
             }
-            if (p - poly[v]).dot(pseudo) >= 0.0 {
+            let t = ((p - a).dot(ab) / len2).clamp(0.0, 1.0);
+            let proj = a + ab * t;
+            let d2 = (p - proj).hypot2();
+            if d2 >= best_d2 {
+                continue;
+            }
+            best_d2 = d2;
+            best_sign = if t <= 1e-9 || t >= 1.0 - 1e-9 {
+                let v = if t <= 1e-9 { j } else { j + 1 };
+                let mut pseudo = Vec2::ZERO;
+                // Walk outward past duplicate points (joint seams repeat the
+                // shared vertex).
+                let mut b = v;
+                while b > 0 {
+                    b -= 1;
+                    let dir = poly[v] - poly[b];
+                    if dir.hypot() > 1e-9 {
+                        let dir = dir.normalize();
+                        pseudo += Vec2::new(-dir.y, dir.x);
+                        break;
+                    }
+                }
+                let mut f = v;
+                while f + 1 < poly.len() {
+                    f += 1;
+                    let dir = poly[f] - poly[v];
+                    if dir.hypot() > 1e-9 {
+                        let dir = dir.normalize();
+                        pseudo += Vec2::new(-dir.y, dir.x);
+                        break;
+                    }
+                }
+                if (p - poly[v]).dot(pseudo) >= 0.0 {
+                    1.0
+                } else {
+                    -1.0
+                }
+            } else if ab.cross(p - a) >= 0.0 {
                 1.0
             } else {
                 -1.0
-            }
-        } else if ab.cross(p - a) >= 0.0 {
-            1.0
-        } else {
-            -1.0
-        };
+            };
+        }
     }
     best_sign * best_d2.sqrt()
 }
@@ -426,9 +510,11 @@ fn band_loss(band: &[BandPt], candidate: &[Point], ink_left: bool) -> f64 {
     if band.is_empty() {
         return 0.0;
     }
+    let blocks = (candidate.len() > 2 * BLOCK_WINDOWS)
+        .then(|| PolyBlocks::new(candidate));
     let mut s = 0.0;
     for bp in band {
-        let sd_c = signed_dist(bp.p, candidate);
+        let sd_c = signed_dist_pruned(bp.p, candidate, blocks.as_ref());
         let sd = if bp.fixed_sd.abs() < sd_c.abs() {
             bp.fixed_sd
         } else {
@@ -586,6 +672,37 @@ fn golden_min(mut f: impl FnMut(f64) -> f64, mut lo: f64, mut hi: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn block_pruning_does_not_change_the_signed_distance() {
+        // A fixed linear congruential sequence keeps the test deterministic.
+        let mut state = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 11) as f64 / (1u64 << 53) as f64
+        };
+        for _ in 0..200 {
+            let seg = [
+                Point::new(next() * 300.0, next() * 300.0),
+                Point::new(next() * 300.0, next() * 300.0),
+                Point::new(next() * 300.0, next() * 300.0),
+                Point::new(next() * 300.0, next() * 300.0),
+            ];
+            // Duplicate seam points, as the slide candidates have.
+            let mut poly = vec![Point::new(next() * 300.0, 0.0), seg[0]];
+            poly.extend(sample_cubic(&seg));
+            let blocks = PolyBlocks::new(&poly);
+            for _ in 0..50 {
+                let p =
+                    Point::new(next() * 340.0 - 20.0, next() * 340.0 - 20.0);
+                let plain = signed_dist(p, &poly);
+                let pruned = signed_dist_pruned(p, &poly, Some(&blocks));
+                assert_eq!(plain.to_bits(), pruned.to_bits());
+            }
+        }
+    }
     use crate::model::geom::line_seg;
     use image::Luma;
 

@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
 use kurbo::Point;
+#[cfg(feature = "parallel")]
+use rayon::prelude::*;
 
 use crate::pipeline::vectorize::fit::{FittedContour, SplitKind};
 
@@ -189,60 +191,80 @@ fn try_slide(
     // the swallowed tail drags the joint laterally too, tilting the whole
     // line off the ink edge.
     let perp = kurbo::Vec2::new(-dir.y, dir.x);
+    let offsets: Vec<(f64, f64)> = (1..=SLIDE_GRID)
+        .flat_map(|step| {
+            let d = d_max * step as f64 / SLIDE_GRID as f64;
+            (-(SLIDE_LATERAL as i32)..=(SLIDE_LATERAL as i32)).map(
+                move |lat_step| {
+                    let lat = lat_step as f64 * SLIDE_LATERAL_MAX
+                        / SLIDE_LATERAL as f64;
+                    (d, lat)
+                },
+            )
+        })
+        .collect();
+    let fit_candidate = |&(d, lat): &(f64, f64)| -> (Point, [Point; 4], f64) {
+        let p2 = joint - dir * d + perp * lat;
+        let line_dir = (p2 - far).normalize();
+        let (cand, loss) = if at_start {
+            // Pivoted line is the loss prefix; the cubic's start
+            // tangent lies ON the line.
+            optimize_handles(
+                p2,
+                line_dir,
+                far_tan,
+                seg[3],
+                (d.max(SLIDE_TRIGGER_HANDLE), far_hlen),
+                &band,
+                ink_left,
+                &[far, p2],
+                &[],
+            )
+        } else {
+            optimize_handles(
+                seg[0],
+                far_tan,
+                -line_dir,
+                p2,
+                (far_hlen, d.max(SLIDE_TRIGGER_HANDLE)),
+                &band,
+                ink_left,
+                &[],
+                &[p2, far],
+            )
+        };
+        (p2, cand, loss)
+    };
+    // The candidates are independent, so they are fitted in parallel. The
+    // selection below runs in grid order, which keeps the result
+    // deterministic.
+    #[cfg(feature = "parallel")]
+    let fitted: Vec<(Point, [Point; 4], f64)> =
+        offsets.par_iter().map(fit_candidate).collect();
+    #[cfg(not(feature = "parallel"))]
+    let fitted: Vec<(Point, [Point; 4], f64)> =
+        offsets.iter().map(fit_candidate).collect();
+
     let mut best: Option<(f64, Point, [Point; 4])> = None;
     let mut dbg_min = (f64::INFINITY, 0.0f64, 0.0f64);
-    for step in 1..=SLIDE_GRID {
-        let d = d_max * step as f64 / SLIDE_GRID as f64;
-        for lat_step in -(SLIDE_LATERAL as i32)..=(SLIDE_LATERAL as i32) {
-            let lat =
-                lat_step as f64 * SLIDE_LATERAL_MAX / SLIDE_LATERAL as f64;
-            let p2 = joint - dir * d + perp * lat;
-            let line_dir = (p2 - far).normalize();
-            let (cand, loss) = if at_start {
-                // Pivoted line is the loss prefix; the cubic's start
-                // tangent lies ON the line.
-                optimize_handles(
-                    p2,
-                    line_dir,
-                    far_tan,
-                    seg[3],
-                    (d.max(SLIDE_TRIGGER_HANDLE), far_hlen),
-                    &band,
-                    ink_left,
-                    &[far, p2],
-                    &[],
-                )
-            } else {
-                optimize_handles(
-                    seg[0],
-                    far_tan,
-                    -line_dir,
-                    p2,
-                    (far_hlen, d.max(SLIDE_TRIGGER_HANDLE)),
-                    &band,
-                    ink_left,
-                    &[],
-                    &[p2, far],
-                )
-            };
-            if loss < dbg_min.0 {
-                dbg_min = (loss, d, lat);
-            }
-            if loss > limit {
-                continue;
-            }
-            // The slide must actually heal the joint-side handle.
-            let joint_h = if at_start {
-                (cand[1] - cand[0]).hypot()
-            } else {
-                (cand[2] - cand[3]).hypot()
-            };
-            if joint_h < SLIDE_TRIGGER_HANDLE {
-                continue;
-            }
-            if best.as_ref().is_none_or(|(l, _, _)| loss < *l) {
-                best = Some((loss, p2, cand));
-            }
+    for (&(d, lat), &(p2, cand, loss)) in offsets.iter().zip(&fitted) {
+        if loss < dbg_min.0 {
+            dbg_min = (loss, d, lat);
+        }
+        if loss > limit {
+            continue;
+        }
+        // The slide must actually heal the joint-side handle.
+        let joint_h = if at_start {
+            (cand[1] - cand[0]).hypot()
+        } else {
+            (cand[2] - cand[3]).hypot()
+        };
+        if joint_h < SLIDE_TRIGGER_HANDLE {
+            continue;
+        }
+        if best.as_ref().is_none_or(|(l, _, _)| loss < *l) {
+            best = Some((loss, p2, cand));
         }
     }
     let Some((loss, p2, cand)) = best else {
