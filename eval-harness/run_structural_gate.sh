@@ -24,6 +24,7 @@ python3 "$SCRIPT_DIR/check_structural_gate.py" "$RUN_LABEL" \
 
 "$SCRIPT_DIR/run_trace_stress_gate.sh" \
     --no-build \
+    --reference-ufo "${REFERENCE_UFO:-$SCRIPT_DIR/reference.ufo}" \
     --profile lowres2x \
     --min-eval-score 0.69 \
     -- "$@"
