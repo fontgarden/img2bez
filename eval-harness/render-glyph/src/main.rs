@@ -2,7 +2,10 @@
 //!
 //! The output image spans the full ascender-to-descender height of the font,
 //! with the glyph drawn black on white. This matches an img2bez trace invoked
-//! with `--target-height (ascender - descender)` and `--y-offset descender`.
+//! with `--target-height` and `--y-offset` set to the printed `target_height`
+//! and `y_offset` values. For a glyph that stays inside the vertical metrics
+//! these are `ascender - descender` and `descender`. For a glyph that
+//! overshoots them, the image is taller and the two values describe it.
 //!
 //! This is the Rust replacement for the old `render_glyph.py` drawbot-skia
 //! renderer. It is a dev-only eval-harness tool (never published).
@@ -109,12 +112,30 @@ fn main() {
         (b.x0, b.y0, b.y1)
     };
 
+    // Glyphs that overshoot the font's vertical metrics (round capitals when
+    // the ascender equals the cap height) extend the canvas by whole pixel
+    // rows. The scale stays the same, so the reported `target_height` and
+    // `y_offset` describe the extended canvas.
+    const OVERSHOOT_MARGIN_PX: f64 = 4.0;
+    let rows_above = if max_y > ascender {
+        ((max_y - ascender) * scale + OVERSHOOT_MARGIN_PX).ceil()
+    } else {
+        0.0
+    };
+    let rows_below = if min_y < descender {
+        ((descender - min_y) * scale + OVERSHOOT_MARGIN_PX).ceil()
+    } else {
+        0.0
+    };
+    let descender = descender - rows_below / scale;
+    let total_height = total_height + (rows_above + rows_below) / scale;
+
     // Negative-LSB glyphs (j, f, ...) extend left of x=0; widen the canvas and
     // shift the drawing right so the whole glyph is visible.
     let x_shift_font = (-min_x).max(0.0);
     let px_x_offset = (x_shift_font * scale + 0.5) as i64;
     let px_width = (((advance_width * scale) as i64) + px_x_offset).max(1) as u32;
-    let px_height = args.height;
+    let px_height = args.height + (rows_above + rows_below) as u32;
 
     let mut pixmap = Pixmap::new(px_width, px_height)
         .unwrap_or_else(|| die(format!("invalid canvas size {px_width}x{px_height}")));

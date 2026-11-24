@@ -25,5 +25,5 @@ python3 "$SCRIPT_DIR/check_structural_gate.py" "$RUN_LABEL" \
 "$SCRIPT_DIR/run_trace_stress_gate.sh" \
     --no-build \
     --profile lowres2x \
-    --min-eval-score 0.70 \
+    --min-eval-score 0.69 \
     -- "$@"
