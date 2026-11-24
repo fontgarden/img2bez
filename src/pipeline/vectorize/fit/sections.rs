@@ -7,6 +7,7 @@ use kurbo::{Point, Vec2};
 
 use crate::model::geom::line_seg;
 
+use super::super::nodes::{Node, NodeKind};
 use super::fallback::fit_open_samples;
 use super::{
     CONSTRAINED_FIT_TOLERANCE_FACTOR, CORNER_AXIS_SNAP_DEG,
@@ -32,6 +33,14 @@ pub(super) fn fit_sections(
     let mut segs: Vec<[Point; 4]> = Vec::new();
     let mut is_line: Vec<bool> = Vec::new();
     let mut joint_kind: Vec<SplitKind> = Vec::new();
+    // Split `si` is node `si`; joints that the fitter adds get the
+    // numbers after the splits.
+    let mut node: Vec<Node> = Vec::new();
+    let mut serial = ns as u32;
+    let mut fitter_joint = || {
+        serial += 1;
+        Node::inserted(serial - 1, NodeKind::FitterJoint, "fit_sections")
+    };
     for si in 0..ns {
         let a = splits[si];
         let b = splits[(si + 1) % ns];
@@ -56,6 +65,7 @@ pub(super) fn fit_sections(
             segs.push(line_seg(samples[0], samples[samples.len() - 1]));
             is_line.push(true);
             joint_kind.push(a.kind);
+            node.push(Node::selected(si as u32, a.kind));
         } else {
             let start_tangent = constrained_end_tangent(&samples, a.kind, true);
             let end_tangent = constrained_end_tangent(&samples, b.kind, false);
@@ -66,6 +76,7 @@ pub(super) fn fit_sections(
                 segs.push(single);
                 is_line.push(false);
                 joint_kind.push(a.kind);
+                node.push(Node::selected(si as u32, a.kind));
             } else if let Some((pair, pair_lines)) = fit_split_at_inflection(
                 &samples,
                 start_tangent,
@@ -82,6 +93,11 @@ pub(super) fn fit_sections(
                         a.kind
                     } else {
                         SplitKind::FitterJoint
+                    });
+                    node.push(if k == 0 {
+                        Node::selected(si as u32, a.kind)
+                    } else {
+                        fitter_joint()
                     });
                 }
             } else {
@@ -105,6 +121,11 @@ pub(super) fn fit_sections(
                     } else {
                         SplitKind::FitterJoint
                     });
+                    node.push(if k == 0 {
+                        Node::selected(si as u32, a.kind)
+                    } else {
+                        fitter_joint()
+                    });
                 }
             }
         }
@@ -113,6 +134,7 @@ pub(super) fn fit_sections(
         segs,
         is_line,
         joint_kind,
+        node,
     }
 }
 
