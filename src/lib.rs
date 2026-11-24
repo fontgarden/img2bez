@@ -260,13 +260,15 @@ pub fn trace_sdf(
     let contours = pipeline::vectorize::subpixel::extract_iso_contours_fn(
         vw, vh, &sample, min_area,
     );
-    let curves =
-        pipeline::vectorize::fit_contours(&contours, vh as u32, opts, None);
+    let (curves, drivers) = pipeline::vectorize::fit_contours(
+        &contours, vh as u32, opts, None, false,
+    );
     let mut outline = pipeline::preprocess::finish_trace(
         curves,
         (vw as u32, vh as u32),
         opts,
         t_start,
+        drivers,
     )?;
     outline.normalize_starts(opts.rtl_start);
     Ok(outline)

@@ -16,7 +16,7 @@ mod straighten;
 use kurbo::BezPath;
 
 use crate::model::config::TraceOptions;
-use crate::pipeline::vectorize::oracle::ContourLedger;
+use crate::pipeline::vectorize::driver::{self, PassDriver};
 
 /// Max angle (degrees) from exact H/V before a handle is snapped; catches
 /// residual off-axis handles introduced by grid snapping.
@@ -33,30 +33,24 @@ const PHOTO_FAIR_DEV: f64 = 3.0;
 /// points; deviation-fair on the photo profile) → grid snap → H/V handle
 /// snap → inflection anchoring → chamfer → handle evening → handle cap →
 /// integer handle rounding.
-pub fn process(paths: &[BezPath], config: &TraceOptions) -> Vec<BezPath> {
-    process_recorded(paths, config, None)
-}
-
-/// [`process`] that also records the source deviation of every contour
-/// after every pass in `ledgers` (one per path, same order). The ledgers
-/// only read the paths; the result is the same with and without them.
-pub(crate) fn process_recorded(
+///
+/// Every pass runs through [`driver::run_paths`]. `drivers` holds the
+/// driver of every path (same order), from the fit stage; `None` when the
+/// paths have no source boundary.
+pub(crate) fn process(
     paths: &[BezPath],
     config: &TraceOptions,
-    mut ledgers: Option<&mut [ContourLedger]>,
+    mut drivers: Option<&mut [PassDriver]>,
 ) -> Vec<BezPath> {
-    let mut note = |pass: &'static str, result: &[BezPath]| {
-        if let Some(ledgers) = ledgers.as_deref_mut() {
-            for (l, p) in ledgers.iter_mut().zip(result) {
-                l.record_path(pass, p, true);
-            }
-        }
-    };
     let mut result = paths.to_vec();
 
     if config.fix_direction {
-        result = direction::fix_directions(&result);
-        note("fix_directions", &result);
+        result = driver::run_paths(
+            drivers.as_deref_mut(),
+            "fix_directions",
+            &result,
+            direction::fix_directions,
+        );
     }
 
     // Faithful mode: the contour is the truth; no design cleanup.
@@ -73,14 +67,20 @@ pub(crate) fn process_recorded(
             config.cleanup_max_deviation,
         )
     };
-    result = constrain(
+    result = driver::run_paths(
+        drivers.as_deref_mut(),
+        "flatten_straight_runs",
         &result,
-        result
-            .iter()
-            .map(straighten::flatten_straight_runs)
-            .collect(),
+        |paths| {
+            constrain(
+                paths,
+                paths
+                    .iter()
+                    .map(straighten::flatten_straight_runs)
+                    .collect(),
+            )
+        },
     );
-    note("flatten_straight_runs", &result);
 
     let fair_dev = if config.profile == crate::model::config::Profile::Photo {
         // IMG2BEZ_PHOTO_FAIR_DEV overrides the default for offline tuning
@@ -92,83 +92,118 @@ pub(crate) fn process_recorded(
     } else {
         simplify::KEEP_ALL_EXTREMA
     };
-    result = constrain(
+    result = driver::run_paths(
+        drivers.as_deref_mut(),
+        "remove_redundant_points",
         &result,
-        result
-            .iter()
-            .map(|p| simplify::remove_redundant_points(p, fair_dev))
-            .collect(),
+        |paths| {
+            constrain(
+                paths,
+                paths
+                    .iter()
+                    .map(|p| simplify::remove_redundant_points(p, fair_dev))
+                    .collect(),
+            )
+        },
     );
-    note("remove_redundant_points", &result);
 
     if config.grid > 0 {
         let grid = config.grid as f64;
         // Two-tier dyadic self-labeling snap when a coarser structure grid is
         // set (e.g. 8 over a fine grid of 2); otherwise a single-grid snap.
-        result = constrain(
+        result = driver::run_paths(
+            drivers.as_deref_mut(),
+            "grid_snap",
             &result,
-            if config.structure_grid > config.grid {
-                let structure = config.structure_grid as f64;
-                result
-                    .iter()
-                    .map(|p| snap::to_two_tier_grid(p, grid, structure))
-                    .collect()
-            } else {
-                result.iter().map(|p| snap::to_grid(p, grid)).collect()
+            |paths| {
+                constrain(
+                    paths,
+                    if config.structure_grid > config.grid {
+                        let structure = config.structure_grid as f64;
+                        paths
+                            .iter()
+                            .map(|p| snap::to_two_tier_grid(p, grid, structure))
+                            .collect()
+                    } else {
+                        paths.iter().map(|p| snap::to_grid(p, grid)).collect()
+                    },
+                )
             },
         );
-        note("grid_snap", &result);
     }
 
     // H/V snap spares smooth inflection points (their near-axis tangents are
     // meant to stay diagonal) and corner anchors (forcing a stroke-end
     // corner handle onto an axis visibly reshapes a taper).
-    result = constrain(
+    result = driver::run_paths(
+        drivers.as_deref_mut(),
+        "hv_handles",
         &result,
-        result
-            .iter()
-            .map(|p| {
-                let keep = inflection::smooth_inflection_points(p);
-                let corners = snap::corner_anchor_points(p);
-                snap::hv_handles(
-                    p,
-                    HV_HANDLE_SNAP_THRESHOLD_DEG,
-                    &keep,
-                    &corners,
-                )
-            })
-            .collect(),
+        |paths| {
+            constrain(
+                paths,
+                paths
+                    .iter()
+                    .map(|p| {
+                        let keep = inflection::smooth_inflection_points(p);
+                        let corners = snap::corner_anchor_points(p);
+                        snap::hv_handles(
+                            p,
+                            HV_HANDLE_SNAP_THRESHOLD_DEG,
+                            &keep,
+                            &corners,
+                        )
+                    })
+                    .collect(),
+            )
+        },
     );
-    note("hv_handles", &result);
 
     // Inflection anchoring runs after H/V snap so its off-axis handles
     // survive; the new point is grid-snapped here.
     let grid = config.grid.max(0) as f64;
-    result = constrain(
+    result = driver::run_paths(
+        drivers.as_deref_mut(),
+        "split_inflections",
         &result,
-        result
-            .iter()
-            .map(|p| inflection::split_inflections(p, grid))
-            .collect(),
+        |paths| {
+            constrain(
+                paths,
+                paths
+                    .iter()
+                    .map(|p| inflection::split_inflections(p, grid))
+                    .collect(),
+            )
+        },
     );
-    note("split_inflections", &result);
 
     if config.chamfer_size > 0.0 {
         let size = config.chamfer_size;
         let min = config.chamfer_min_edge;
-        result = constrain(
+        result = driver::run_paths(
+            drivers.as_deref_mut(),
+            "chamfer",
             &result,
-            result
-                .iter()
-                .map(|p| chamfer::chamfer(p, size, min))
-                .collect(),
+            |paths| {
+                constrain(
+                    paths,
+                    paths
+                        .iter()
+                        .map(|p| chamfer::chamfer(p, size, min))
+                        .collect(),
+                )
+            },
         );
-        note("chamfer", &result);
     }
 
-    result =
-        constrain(&result, result.iter().map(even::even_handles).collect());
-    note("even_handles", &result);
+    result = driver::run_paths(
+        drivers.as_deref_mut(),
+        "even_handles",
+        &result,
+        |paths| {
+            constrain(paths, paths.iter().map(even::even_handles).collect())
+        },
+    );
 
     // Last geometric pass: clamp handles the stages above pushed outside
     // their magic triangle (H/V snap and inflection anchoring rotate handle
@@ -176,22 +211,30 @@ pub(crate) fn process_recorded(
     // Endpoints move by at most one snap grid step between the fitted
     // reference and this pass.
     let pos_tol = f64::from(config.grid.max(config.structure_grid).max(1));
-    result = constrain(
+    result = driver::run_paths(
+        drivers.as_deref_mut(),
+        "cap_handles",
         &result,
-        result
-            .iter()
-            .zip(&reference)
-            .map(|(p, r)| even::cap_handles(p, r, pos_tol))
-            .collect(),
+        |paths| {
+            constrain(
+                paths,
+                paths
+                    .iter()
+                    .zip(&reference)
+                    .map(|(p, r)| even::cap_handles(p, r, pos_tol))
+                    .collect(),
+            )
+        },
     );
-    note("cap_handles", &result);
 
     if config.grid > 0 {
-        result = constrain(
-            &result,
-            result.iter().map(snap::round_handles).collect(),
-        );
-        note("round_handles", &result);
+        result =
+            driver::run_paths(drivers, "round_handles", &result, |paths| {
+                constrain(
+                    paths,
+                    paths.iter().map(snap::round_handles).collect(),
+                )
+            });
     }
 
     result

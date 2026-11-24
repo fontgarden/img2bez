@@ -9,6 +9,7 @@
 
 use kurbo::{BezPath, PathEl, Point, Vec2};
 
+use super::driver::PassDriver;
 use super::subpixel::SubpixelContour;
 
 mod corners;
@@ -240,8 +241,8 @@ pub(super) struct FittedContour {
     pub(super) joint_kind: Vec<SplitKind>,
 }
 
-/// Trace one sub-pixel contour into a type-quality BezPath (px space).
-/// `raster` enables the optional raster-loss refinement; `None` skips it.
+/// [`trace_contour_driven`] with a driver that has no source boundary.
+#[cfg(test)]
 pub fn trace_contour(
     contour: &SubpixelContour,
     accuracy: f64,
@@ -251,7 +252,7 @@ pub fn trace_contour(
     soft_source: bool,
     raster: Option<&super::refine::RasterTarget>,
 ) -> BezPath {
-    trace_contour_recorded(
+    trace_contour_driven(
         contour,
         accuracy,
         smoothing,
@@ -259,15 +260,16 @@ pub fn trace_contour(
         corner_smear,
         soft_source,
         raster,
-        None,
+        &mut PassDriver::unsourced(),
     )
 }
 
-/// [`trace_contour`] that also records the source deviation after every
-/// pass in `ledger` (see `super::oracle`). The ledger only reads the
-/// geometry; the returned path is the same with and without it.
-#[allow(clippy::too_many_arguments)] // trace_contour's options plus the ledger
-pub(super) fn trace_contour_recorded(
+/// Trace one sub-pixel contour into a type-quality BezPath (px space).
+/// `raster` enables the optional raster-loss refinement; `None` skips it.
+/// Every pass after section fitting runs through `driver` (see
+/// `super::driver`).
+#[allow(clippy::too_many_arguments)] // the trace options plus the driver
+pub(super) fn trace_contour_driven(
     contour: &SubpixelContour,
     accuracy: f64,
     smoothing: f64,
@@ -275,7 +277,7 @@ pub(super) fn trace_contour_recorded(
     corner_smear: bool,
     soft_source: bool,
     raster: Option<&super::refine::RasterTarget>,
-    mut ledger: Option<&mut super::oracle::ContourLedger>,
+    driver: &mut PassDriver,
 ) -> BezPath {
     let plan = match plan_contour(
         contour,
@@ -287,26 +289,20 @@ pub(super) fn trace_contour_recorded(
     ) {
         PlanOutcome::TooSmall => {
             let path = polyline_path(&contour.points);
-            if let Some(l) = ledger.as_mut() {
-                l.record_path("polyline", &path, false);
-            }
+            driver.enter_path("polyline", &path);
             return path;
         }
         PlanOutcome::NoSplits { smoothed } => {
             // Degenerate: fit the whole closed loop.
             let path = fit_samples_closed(&smoothed, accuracy);
-            if let Some(l) = ledger.as_mut() {
-                l.record_target(&smoothed, &[]);
-                l.record_path("fit_closed", &path, false);
-            }
+            driver.target(&smoothed, &[]);
+            driver.enter_path("fit_closed", &path);
             return path;
         }
         PlanOutcome::Plan(plan) => plan,
     };
     let n = plan.smoothed.len();
-    if let Some(l) = ledger.as_mut() {
-        l.record_target(&plan.smoothed, &plan.splits);
-    }
+    driver.target(&plan.smoothed, &plan.splits);
 
     // Raster refinement runs after G1 alignment (handle directions final)
     // but before G2 harmonization (style keeps the last word).
@@ -317,9 +313,9 @@ pub(super) fn trace_contour_recorded(
         n,
         accuracy,
     );
-    note(&mut ledger, "fit_sections", &fitted);
-    let fitted = merge_collinear_lines(fitted);
-    note(&mut ledger, "merge_collinear_lines", &fitted);
+    driver.enter("fit_sections", &fitted);
+    let fitted =
+        driver.fitted("merge_collinear_lines", fitted, merge_collinear_lines);
     let round_points: Vec<Point> = plan
         .rounds
         .iter()
@@ -328,39 +324,29 @@ pub(super) fn trace_contour_recorded(
             Point::new(x, y)
         })
         .collect();
-    let fitted = collapse_corner_slivers(fitted, &round_points);
-    note(&mut ledger, "collapse_corner_slivers", &fitted);
-    let fitted = collapse_micro_lines(fitted);
-    note(&mut ledger, "collapse_micro_lines", &fitted);
-    let fitted = tame_short_cubic_handles(fitted);
-    note(&mut ledger, "tame_short_cubic_handles", &fitted);
-    let fitted = smooth_joins(fitted);
-    note(&mut ledger, "smooth_joins", &fitted);
+    let fitted = driver.fitted("collapse_corner_slivers", fitted, |c| {
+        collapse_corner_slivers(c, &round_points)
+    });
+    let fitted =
+        driver.fitted("collapse_micro_lines", fitted, collapse_micro_lines);
+    let fitted = driver.fitted(
+        "tame_short_cubic_handles",
+        fitted,
+        tame_short_cubic_handles,
+    );
+    let fitted = driver.fitted("smooth_joins", fitted, smooth_joins);
     let fitted = match raster {
-        Some(rt) => {
-            super::refine::refine_contour(fitted, rt, ledger.as_deref_mut())
-        }
+        Some(rt) => super::refine::refine_contour(fitted, rt, driver),
         None => fitted,
     };
-    let fitted = harmonize(fitted);
-    note(&mut ledger, "harmonize", &fitted);
-    let fitted = cap_handle_reach(
-        fitted,
-        Some((&plan.smoothed, accuracy * CONSTRAINED_FIT_TOLERANCE_FACTOR)),
-    );
-    note(&mut ledger, "cap_handle_reach", &fitted);
+    let fitted = driver.fitted("harmonize", fitted, harmonize);
+    let fitted = driver.fitted("cap_handle_reach", fitted, |c| {
+        cap_handle_reach(
+            c,
+            Some((&plan.smoothed, accuracy * CONSTRAINED_FIT_TOLERANCE_FACTOR)),
+        )
+    });
     contour_to_bezpath(&fitted)
-}
-
-/// Record `contour` after `pass` when a ledger is present.
-pub(super) fn note(
-    ledger: &mut Option<&mut super::oracle::ContourLedger>,
-    pass: &'static str,
-    contour: &FittedContour,
-) {
-    if let Some(l) = ledger.as_mut() {
-        l.record_fitted(pass, contour);
-    }
 }
 
 /// The structure plan for one contour — every structural decision the

@@ -232,12 +232,13 @@ fn trace_subpixel_pipeline(
 ) -> Result<Outline, TraceError> {
     let dims = raw.dimensions();
     log_load(dims, "sub-pixel iso", config);
-    let (curves, ledgers) = if vectorize::oracle::enabled() {
-        vectorize::trace_subpixel_recorded(&raw, threshold, config, true)
-    } else {
-        (vectorize::trace_subpixel(&raw, threshold, config), None)
-    };
-    finish_trace_recorded(curves, dims, config, t_start, ledgers)
+    let (curves, drivers) = vectorize::trace_subpixel_driven(
+        &raw,
+        threshold,
+        config,
+        vectorize::oracle::enabled(),
+    );
+    finish_trace(curves, dims, config, t_start, drivers)
 }
 
 fn log_load(dims: (u32, u32), pipeline: &str, config: &TraceOptions) {
@@ -253,24 +254,15 @@ fn log_load(dims: (u32, u32), pipeline: &str, config: &TraceOptions) {
     }
 }
 
+/// Run the cleanup passes on the fitted `curves` and build the outline.
+/// `drivers` holds the pass driver of every curve (same order), from
+/// [`vectorize::fit_contours`]; the cleanup passes run through them.
 pub(crate) fn finish_trace(
     curves: Vec<BezPath>,
     dims: (u32, u32),
     config: &TraceOptions,
     t_start: Option<Instant>,
-) -> Result<Outline, TraceError> {
-    finish_trace_recorded(curves, dims, config, t_start, None)
-}
-
-/// [`finish_trace`] that also records the cleanup passes in `ledgers` (one
-/// per curve, from [`vectorize::trace_subpixel_recorded`]) and reports
-/// them. The outline does not depend on `ledgers`.
-fn finish_trace_recorded(
-    curves: Vec<BezPath>,
-    dims: (u32, u32),
-    config: &TraceOptions,
-    t_start: Option<Instant>,
-    mut ledgers: Option<Vec<vectorize::oracle::ContourLedger>>,
+    mut drivers: Option<Vec<vectorize::driver::PassDriver>>,
 ) -> Result<Outline, TraceError> {
     let h = dims.1;
     let scale = config.em_height / h as f64;
@@ -295,13 +287,15 @@ fn finish_trace_recorded(
         }
         curves.clone()
     } else {
-        match ledgers.as_deref_mut() {
-            Some(l) => cleanup::process_recorded(&curves, config, Some(l)),
-            None => cleanup::process(&curves, config),
-        }
+        cleanup::process(&curves, config, drivers.as_deref_mut())
     };
-    if let Some(ledgers) = &ledgers {
-        vectorize::oracle::emit(ledgers);
+    let ledgers: Vec<vectorize::oracle::ContourLedger> = drivers
+        .into_iter()
+        .flatten()
+        .filter_map(vectorize::driver::PassDriver::into_ledger)
+        .collect();
+    if !ledgers.is_empty() {
+        vectorize::oracle::emit(&ledgers);
     }
 
     let mut steps: Vec<&str> = Vec::new();
