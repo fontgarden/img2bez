@@ -34,8 +34,9 @@
 //! the boundary before smoothing, outside the raw zone. A straight section
 //! gets a line through all of its samples. A curved section gets a
 //! parabola through a window of twice the smoothed zone next to the raw
-//! zone. The corner is the intersection of the two models, and its
-//! tangents are the model directions there.
+//! zone, or a line when it is shorter than that window. The corner is the
+//! intersection of the two models, and its tangents are the model
+//! directions there.
 //!
 //! The corner is accepted when the boundary before smoothing is within
 //! the distance that the raster can move a sharp corner of that turn
