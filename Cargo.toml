@@ -61,8 +61,10 @@ render = ["dep:tiny-skia", "dep:png"]
 # regression tests yet; opt in explicitly.
 experimental-refit = []
 
+# The stable feature set. `experimental-refit` stays out of the published
+# documentation.
 [package.metadata.docs.rs]
-all-features = true
+features = ["cli", "ufo", "parallel", "render"]
 
 [lints.rust]
 unsafe_code = "forbid"

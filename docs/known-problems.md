@@ -29,6 +29,40 @@ outline, in rough priority order. Each item is measured, not speculative.
   cubic with ~6-unit handles rounds to a few degrees of tangent
   mismatch at `--grid 2`; exact at `--grid 0`. Cosmetic, known class.
 
+## Master sets
+
+* **Joint master output skips cleanup.** `trace_masters` returns the joint
+  fit directly. The `grid`, `structure_grid`, `mode`, `chamfer_size`, and
+  `cleanup_max_deviation` options apply only on the fallback path, so
+  joint outlines have points off the grid.
+* **Contours pair across masters by area rank.** When two counters swap
+  area rank between weights (possible in B, 8, g), the pairing is wrong
+  and the report still reads `compatible`. Pairing by position is the fix.
+
+## Cleanup
+
+* **Grid snap can produce coincident points.** A feature narrower than
+  one grid step (a 2.5 px hairline at `--grid 8`) snaps both sides to the
+  same coordinate, and no pass removes the duplicate points.
+* **Grid snap does not move handles with their anchor.** The tangent
+  break at smooth joins grows with the grid: 1.2 degrees at `--grid 2`,
+  10.8 degrees at `--grid 8`.
+* **`cleanup_max_deviation` accepts passes one at a time.** A budget
+  below about `grid / 1.4` rejects the grid snap but can accept the handle
+  rounding that follows, so anchors stay off the grid without a report.
+* **Chamfer points are off the grid.** Chamfering runs after the grid
+  snap and does not snap the bevel endpoints.
+* **The structure depends on contour direction and start.** Mirroring an
+  image changes the on-curve count in about a quarter of random blob
+  shapes. The corner non-maximum suppression and the bracket-zone merge
+  are the known direction-dependent steps.
+
+## Placement
+
+* **`SourceBox::Canvas` and `SourceBox::Custom` ignore the box position.**
+  `trace_place` puts the bottom of the ink on the bottom of the target
+  band for every source box. Only the box height is used.
+
 ## Learned components (opt-in)
 
 * **Head features are not resolution-invariant.** The site head's
@@ -46,6 +80,9 @@ outline, in rough priority order. Each item is measured, not speculative.
 
 ## Harness
 
+* The reference UFO is a link to a font that changes. The baseline of
+  2026-11-23 was recorded against Virtua Grotesk Regular at commit
+  `f7b37c757`. When the reference font changes, record a new baseline.
 * The structural gate's baseline (`eval-harness/baselines/current.tsv`)
   must be re-baselined whenever the default pipeline or the harness
   renderer changes; a stale baseline reads as phantom regressions.

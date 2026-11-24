@@ -1,6 +1,8 @@
 # img2bez
 
 [![CI](https://github.com/fontgarden/img2bez/actions/workflows/ci.yml/badge.svg)](https://github.com/fontgarden/img2bez/actions/workflows/ci.yml)
+[![Crates.io](https://img.shields.io/crates/v/img2bez.svg)](https://crates.io/crates/img2bez)
+[![Docs.rs](https://docs.rs/img2bez/badge.svg)](https://docs.rs/img2bez)
 [![Apache 2.0 or MIT license.](https://img.shields.io/badge/license-Apache--2.0_OR_MIT-blue.svg)](#license)
 [![Linebender Zulip chat.](https://img.shields.io/badge/Linebender-Zulip-blue?logo=Zulip)](https://xi.zulipchat.com)
 
@@ -12,7 +14,7 @@ structure to a human. img2bez aims for the structure a font source
 needs: points at extrema with horizontal or vertical handles, straight
 segments as lines, points at inflections, smooth joins harmonized
 toward G2, and the minimum number of points that render the shape.
-Traces run in milliseconds on a CPU. Built on
+A 700 px glyph image traces in 70 ms on average on a laptop CPU. Built on
 [kurbo](https://crates.io/crates/kurbo) and
 [norad](https://crates.io/crates/norad) from the
 [Linebender](https://linebender.org) ecosystem.
@@ -24,13 +26,15 @@ rationale and an interactive in-browser demo.
 
 ## Install
 
-Not yet published to crates.io. Install from GitHub for now
-(requires Rust 1.88 or newer; run `rustup update` first):
+img2bez requires Rust 1.88 or newer.
 
 ```bash
-cargo install --git https://github.com/fontgarden/img2bez img2bez    # the CLI
-cargo add --git https://github.com/fontgarden/img2bez img2bez        # as a library
+cargo install img2bez    # the CLI
+cargo add img2bez        # as a library
 ```
+
+To install the development version, add
+`--git https://github.com/fontgarden/img2bez` to either command.
 
 ## Quick start
 
@@ -105,14 +109,14 @@ The default `None` preserves the existing profile cleanup behavior.
 ```
  Input image (grayscale)
       |
- 1. Sub-pixel boundary extraction — marching squares at the
+ 1. Sub-pixel boundary extraction: marching squares at the
     threshold iso-level; the anti-aliasing carries ~0.1px accuracy
- 2. Structure detection — corners, straights, tangent points,
+ 2. Structure detection: corners, straights, tangent points,
     extrema, inflections from the curvature signal
- 3. Constrained cubic fitting — tangent directions fixed (exactly
+ 3. Constrained cubic fitting: tangent directions fixed (exactly
     H/V at extrema), handle lengths solved, candidate structures
     scored against the source pixels
- 4. Font cleanup — contour direction, grid snapping, H/V handle
+ 4. Font cleanup: contour direction, grid snapping, H/V handle
     correction, G2 harmonization, corner reconstruction
       |
  UFO / GLIF / JSON / SVG
@@ -120,8 +124,8 @@ The default `None` preserves the existing profile cleanup behavior.
 
 Optional learned models (tiny decision heads, a few KB each, plain Rust
 inference) can replace individual structural judgment calls. They only
-choose between structures the procedural pipeline proposes — all
-drawing stays procedural — and they are **off by default**
+choose between structures the procedural pipeline proposes. All
+drawing stays procedural. The models are **off by default**
 (`IMG2BEZ_SITE_HEAD=1`, or `siteHead` in the wasm config). The
 [demo](https://elih.net/blog/img2bez) has a live rules-vs-learned
 toggle.
@@ -131,14 +135,14 @@ toggle.
 The eval harness traces clean renders of a reference font and scores
 the result against the original UFO outlines (point count and
 placement, line/curve structure, H/V handles). Across basic Latin
-(a–z, A–Z, 0–9): mean structural score **0.964**, 12 glyphs exact,
-62/62 pass. Try your own images in the
+(a–z, A–Z, 0–9): mean structural score **0.963**, 14 glyphs exact,
+62 of 62 traced. Try your own images in the
 [demo](https://elih.net/blog/img2bez).
 
-![A structure-compare sheet: the source font's outline structure (left) next to img2bez's trace of a rendering of it (right) — identical point counts, smooth points, corners, and handles.](https://raw.githubusercontent.com/fontgarden/img2bez/main/docs/images/structure-compare-a.png)
+![A structure-compare sheet: the source font's outline structure (left) next to img2bez's trace of a rendering of it (right), with identical point counts, smooth points, corners, and handles.](https://raw.githubusercontent.com/fontgarden/img2bez/main/docs/images/structure-compare-a.png)
 
 *A `structure-compare` sheet: the source font's outlines (left), the
-trace of a 1024px rendering of them (right) — same 27 points, same
+trace of a 1024px rendering of them (right): same 27 points, same
 structure.*
 
 <details>
@@ -146,22 +150,22 @@ structure.*
 
 | Glyph | Score | Glyph | Score | Glyph | Score | Glyph | Score |
 |-------|-------|-------|-------|-------|-------|-------|-------|
-| i | 1.000 | j | 0.987 | 6 | 0.967 | D | 0.946 |
-| o | 1.000 | q | 0.987 | 9 | 0.967 | S | 0.943 |
-| v | 1.000 | z | 0.986 | B | 0.965 | b | 0.939 |
-| E | 1.000 | P | 0.986 | g | 0.964 | p | 0.938 |
-| F | 1.000 | w | 0.982 | U | 0.964 | l | 0.934 |
-| H | 1.000 | J | 0.982 | n | 0.960 | 2 | 0.934 |
-| I | 1.000 | W | 0.982 | h | 0.958 | Y | 0.931 |
-| L | 1.000 | x | 0.981 | u | 0.958 | s | 0.927 |
-| O | 1.000 | R | 0.981 | X | 0.958 | m | 0.922 |
-| T | 1.000 | C | 0.978 | 5 | 0.958 | y | 0.918 |
-| V | 1.000 | a | 0.972 | d | 0.957 | 0 | 0.915 |
-| 1 | 1.000 | 4 | 0.971 | Q | 0.957 | e | 0.909 |
-| 8 | 0.993 | A | 0.969 | c | 0.954 | r | 0.863 |
-| f | 0.991 | 3 | 0.968 | N | 0.950 | 7 | 0.779 |
-| t | 0.991 | k | 0.967 | Z | 0.950 |  |  |
-| M | 0.990 | K | 0.967 | G | 0.948 |  |  |
+| E | 1.000 | P | 0.986 | a | 0.967 | Z | 0.937 |
+| F | 1.000 | J | 0.982 | 6 | 0.967 | n | 0.935 |
+| H | 1.000 | W | 0.982 | g | 0.965 | u | 0.935 |
+| I | 1.000 | 4 | 0.981 | U | 0.964 | l | 0.934 |
+| L | 1.000 | A | 0.979 | t | 0.964 | m | 0.933 |
+| M | 1.000 | X | 0.979 | 8 | 0.963 | S | 0.931 |
+| O | 1.000 | C | 0.978 | B | 0.958 | Y | 0.931 |
+| T | 1.000 | K | 0.978 | 3 | 0.958 | D | 0.929 |
+| V | 1.000 | c | 0.978 | 5 | 0.958 | y | 0.929 |
+| f | 1.000 | k | 0.978 | Q | 0.957 | 0 | 0.915 |
+| i | 1.000 | d | 0.975 | b | 0.950 | 2 | 0.912 |
+| o | 1.000 | p | 0.975 | G | 0.948 | e | 0.901 |
+| v | 1.000 | q | 0.975 | R | 0.944 | s | 0.900 |
+| 1 | 1.000 | w | 0.973 | r | 0.944 | 7 | 0.752 |
+| 9 | 0.991 | z | 0.972 | h | 0.943 |  |  |
+| j | 0.987 | x | 0.969 | N | 0.937 |  |  |
 
 </details>
 
