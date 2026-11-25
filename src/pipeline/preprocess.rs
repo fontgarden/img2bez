@@ -70,6 +70,10 @@ pub(crate) fn preprocess_luma(
         raw = upscaled;
         upscaled_lowres = true;
     }
+    // The ink and paper levels are properties of the source: measure the
+    // threshold before the pre-blur, which lifts the core of a stroke
+    // thinner than the blur and would move the ink level with it.
+    let threshold = bitmap::resolve_threshold(&raw, config);
     // Pre-blur clears soft-scan edge texture before contour extraction.
     // Explicit `pre_blur` wins; otherwise Photo profile (forced or, with
     // `auto_pre_blur`, classified soft) gets a resolution-scaled blur.
@@ -98,7 +102,6 @@ pub(crate) fn preprocess_luma(
         }
         raw = image::imageops::blur(&raw, pre_blur as f32);
     }
-    let threshold = bitmap::resolve_threshold(&raw, config);
     (raw, threshold, (upscaled_lowres, pre_blur > 0.0))
 }
 
