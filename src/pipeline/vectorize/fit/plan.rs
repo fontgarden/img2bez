@@ -23,6 +23,27 @@ use super::{
 /// of the 2*pi/n floor of a convex loop with n samples.
 const SMALL_LOOP_TURN_ALLOWANCE: f64 = 1.5;
 
+/// The outputs of the current structure detectors for one contour, before
+/// the standoff filters and the round anchoring of [`plan_contour`].
+pub(in crate::pipeline::vectorize) struct Detections {
+    /// The ring resampled at `SAMPLE_SPACING`, before smoothing.
+    pub(in crate::pipeline::vectorize) resampled: Vec<(f64, f64)>,
+    pub(in crate::pipeline::vectorize) smoothed: Vec<(f64, f64)>,
+    pub(in crate::pipeline::vectorize) turns: Vec<f64>,
+    /// Smoothing sigma (samples) after the adaptive escalation.
+    pub(in crate::pipeline::vectorize) sigma: f64,
+    pub(in crate::pipeline::vectorize) corners: Vec<usize>,
+    pub(in crate::pipeline::vectorize) brackets: Vec<Split>,
+    pub(in crate::pipeline::vectorize) rounds: Vec<(usize, usize)>,
+    /// Straight runs after the arc-chain filter, before snapping.
+    pub(in crate::pipeline::vectorize) runs: Vec<(usize, usize)>,
+    /// Corner, bracket and snapped run-end splits.
+    pub(in crate::pipeline::vectorize) splits: Vec<Split>,
+    pub(in crate::pipeline::vectorize) line_sections: Vec<(usize, usize)>,
+    /// Extrema and inflections found inside the curved pieces.
+    pub(in crate::pipeline::vectorize) extra: Vec<Split>,
+}
+
 /// Stages 1-3 of `trace_contour`: resample, adaptively smooth, and decide the
 /// structure (corners, straight runs, extrema, inflections).
 pub(in crate::pipeline::vectorize) fn plan_contour(
@@ -33,107 +54,27 @@ pub(in crate::pipeline::vectorize) fn plan_contour(
     soft_source: bool,
     raster: Option<&crate::pipeline::vectorize::refine::RasterTarget>,
 ) -> PlanOutcome {
-    let resampled = resample_closed(&contour.points, SAMPLE_SPACING);
-    let n = resampled.len();
-    if n < 12 {
+    let Some(Detections {
+        smoothed,
+        turns,
+        sigma,
+        rounds,
+        mut splits,
+        line_sections,
+        extra,
+        ..
+    }) = detect_structure(
+        contour,
+        smoothing,
+        corner_deg,
+        corner_smear,
+        soft_source,
+        raster,
+    )
+    else {
         return PlanOutcome::TooSmall;
-    }
-    // Stage 1: adaptive smoothing — escalate sigma until the boundary
-    // reads as clean type geometry. Clamp: `smoothing` is a public field;
-    // zero would NaN the kernel, huge would overflow it.
-    let mut sigma = (SMOOTH_SIGMA * smoothing).clamp(0.05, 50.0);
-    let mut smoothed = gaussian_smooth_closed(&resampled, sigma);
-    let mut turns = vertex_turns(&smoothed);
-    // A closed loop turns by 2*pi in total, so the mean absolute turn of
-    // even a perfect circle is 2*pi/n. On a small contour that floor is
-    // above MAX_MEAN_ABS_TURN, and without this allowance the smoothing
-    // always escalated and shrank the contour.
-    let max_mean_turn = MAX_MEAN_ABS_TURN
-        .max(SMALL_LOOP_TURN_ALLOWANCE * std::f64::consts::TAU / n as f64);
-    for _ in 0..4 {
-        let mean_turn = turns.iter().map(|t| t.abs()).sum::<f64>() / n as f64;
-        if mean_turn <= max_mean_turn
-            && count_turn_spikes(&turns, n, corner_deg)
-                <= n / MIN_SAMPLES_PER_CORNER
-        {
-            break;
-        }
-        sigma *= 1.8;
-        smoothed = gaussian_smooth_closed(&resampled, sigma);
-        turns = vertex_turns(&smoothed);
-    }
-    let corners =
-        detect_corners(&turns, &smoothed, n, corner_deg, sigma, corner_smear);
-    // Soft photographic sources keep their tight ink rounds smooth: the
-    // rounding is wear, not a designed vertex.
-    let (brackets, rounds) = if soft_source {
-        (Vec::new(), Vec::new())
-    } else {
-        detect_round_corner_brackets(
-            &turns, &smoothed, &corners, n, corner_deg, sigma, raster,
-        )
     };
-    let runs = detect_straight_runs(&smoothed, &turns, &corners, n);
-    let runs = drop_arc_chain_runs(runs, &smoothed, &turns, n);
-
-    // Stage 3: assemble splits. Run endpoints snap onto nearby existing
-    // splits so corner-rounding zones don't produce curve slivers.
-    let mut splits: Vec<Split> = corners
-        .iter()
-        .map(|&i| Split {
-            idx: i,
-            kind: SplitKind::Corner,
-        })
-        .collect();
-    splits.extend(brackets);
-    let mut line_sections: Vec<(usize, usize)> = Vec::new();
-    for &(a, b) in &runs {
-        let a = snap_to_existing(a, &splits, n);
-        let b = snap_to_existing(b, &splits, n);
-        if a == b {
-            continue;
-        }
-        for idx in [a, b] {
-            if !splits.iter().any(|s| s.idx == idx) {
-                splits.push(Split {
-                    idx,
-                    kind: SplitKind::Tangent,
-                });
-            }
-        }
-        line_sections.push((a, b));
-    }
-    splits.sort_by_key(|s| s.idx);
-    splits.dedup_by_key(|s| s.idx);
-
-    // Stage 3 (continued): extrema + inflections inside curved pieces.
-    let base = splits.clone();
-    let mut extra: Vec<Split> = Vec::new();
-    let pieces: Vec<(usize, usize)> = if base.is_empty() {
-        // Whole contour: scan twice with a half-rotation so an extremum
-        // at the contour origin is not lost in the scan margins; the
-        // standoff merge dedupes.
-        vec![(0, n), (n / 2, n)]
-    } else {
-        (0..base.len())
-            .map(|i| {
-                let a = base[i].idx;
-                let b = base[(i + 1) % base.len()].idx;
-                let len = (b + n - a) % n;
-                (a, if len == 0 { n } else { len })
-            })
-            .collect()
-    };
-    for &(start, len) in &pieces {
-        if line_sections
-            .iter()
-            .any(|&(a, b)| a == start && (b + n - a) % n == len % n)
-        {
-            continue; // straight piece: no interior points
-        }
-        extra.extend(find_extrema(&smoothed, &turns, start, len, n));
-        extra.extend(find_inflections(&turns, &smoothed, start, len, n));
-    }
+    let n = smoothed.len();
     // An extremum on a designed round marks the round as a corner split
     // would, so it keeps the corner standoff against other extrema.
     let in_round = |i: usize| {
@@ -206,6 +147,135 @@ pub(in crate::pipeline::vectorize) fn plan_contour(
     })
 }
 
+/// Run the current structure detectors on one contour: resampling,
+/// adaptive smoothing, corners, brackets and rounds, straight runs, and
+/// the extrema and inflections inside the curved pieces. `None` when the
+/// contour has too few samples to plan.
+pub(in crate::pipeline::vectorize) fn detect_structure(
+    contour: &SubpixelContour,
+    smoothing: f64,
+    corner_deg: f64,
+    corner_smear: bool,
+    soft_source: bool,
+    raster: Option<&crate::pipeline::vectorize::refine::RasterTarget>,
+) -> Option<Detections> {
+    let resampled = resample_closed(&contour.points, SAMPLE_SPACING);
+    let n = resampled.len();
+    if n < 12 {
+        return None;
+    }
+    // Stage 1: adaptive smoothing — escalate sigma until the boundary
+    // reads as clean type geometry. Clamp: `smoothing` is a public field;
+    // zero would NaN the kernel, huge would overflow it.
+    let mut sigma = (SMOOTH_SIGMA * smoothing).clamp(0.05, 50.0);
+    let mut smoothed = gaussian_smooth_closed(&resampled, sigma);
+    let mut turns = vertex_turns(&smoothed);
+    // A closed loop turns by 2*pi in total, so the mean absolute turn of
+    // even a perfect circle is 2*pi/n. On a small contour that floor is
+    // above MAX_MEAN_ABS_TURN, and without this allowance the smoothing
+    // always escalated and shrank the contour.
+    let max_mean_turn = MAX_MEAN_ABS_TURN
+        .max(SMALL_LOOP_TURN_ALLOWANCE * std::f64::consts::TAU / n as f64);
+    for _ in 0..4 {
+        let mean_turn = turns.iter().map(|t| t.abs()).sum::<f64>() / n as f64;
+        if mean_turn <= max_mean_turn
+            && count_turn_spikes(&turns, n, corner_deg)
+                <= n / MIN_SAMPLES_PER_CORNER
+        {
+            break;
+        }
+        sigma *= 1.8;
+        smoothed = gaussian_smooth_closed(&resampled, sigma);
+        turns = vertex_turns(&smoothed);
+    }
+    let corners =
+        detect_corners(&turns, &smoothed, n, corner_deg, sigma, corner_smear);
+    // Soft photographic sources keep their tight ink rounds smooth: the
+    // rounding is wear, not a designed vertex.
+    let (brackets, rounds) = if soft_source {
+        (Vec::new(), Vec::new())
+    } else {
+        detect_round_corner_brackets(
+            &turns, &smoothed, &corners, n, corner_deg, sigma, raster,
+        )
+    };
+    let runs = detect_straight_runs(&smoothed, &turns, &corners, n);
+    let runs = drop_arc_chain_runs(runs, &smoothed, &turns, n);
+
+    // Stage 3: assemble splits. Run endpoints snap onto nearby existing
+    // splits so corner-rounding zones don't produce curve slivers.
+    let mut splits: Vec<Split> = corners
+        .iter()
+        .map(|&i| Split {
+            idx: i,
+            kind: SplitKind::Corner,
+        })
+        .collect();
+    let brackets_out = brackets.clone();
+    splits.extend(brackets);
+    let mut line_sections: Vec<(usize, usize)> = Vec::new();
+    for &(a, b) in &runs {
+        let a = snap_to_existing(a, &splits, n);
+        let b = snap_to_existing(b, &splits, n);
+        if a == b {
+            continue;
+        }
+        for idx in [a, b] {
+            if !splits.iter().any(|s| s.idx == idx) {
+                splits.push(Split {
+                    idx,
+                    kind: SplitKind::Tangent,
+                });
+            }
+        }
+        line_sections.push((a, b));
+    }
+    splits.sort_by_key(|s| s.idx);
+    splits.dedup_by_key(|s| s.idx);
+
+    // Stage 3 (continued): extrema + inflections inside curved pieces.
+    let base = splits.clone();
+    let mut extra: Vec<Split> = Vec::new();
+    let pieces: Vec<(usize, usize)> = if base.is_empty() {
+        // Whole contour: scan twice with a half-rotation so an extremum
+        // at the contour origin is not lost in the scan margins; the
+        // standoff merge dedupes.
+        vec![(0, n), (n / 2, n)]
+    } else {
+        (0..base.len())
+            .map(|i| {
+                let a = base[i].idx;
+                let b = base[(i + 1) % base.len()].idx;
+                let len = (b + n - a) % n;
+                (a, if len == 0 { n } else { len })
+            })
+            .collect()
+    };
+    for &(start, len) in &pieces {
+        if line_sections
+            .iter()
+            .any(|&(a, b)| a == start && (b + n - a) % n == len % n)
+        {
+            continue; // straight piece: no interior points
+        }
+        extra.extend(find_extrema(&smoothed, &turns, start, len, n));
+        extra.extend(find_inflections(&turns, &smoothed, start, len, n));
+    }
+    Some(Detections {
+        resampled,
+        smoothed,
+        turns,
+        sigma,
+        corners,
+        brackets: brackets_out,
+        rounds,
+        runs,
+        splits,
+        line_sections,
+        extra,
+    })
+}
+
 /// A designed round has no corner split, so the fitter carries its turn
 /// inside a curve piece. A cubic can hold a round together with a flank
 /// that bends the same way. When the flank bends the other way, the piece
@@ -262,7 +332,10 @@ fn anchor_rounds(
 // ── Stage 1: resampling and smoothing ────────────────────────────────
 
 /// Resample a closed polyline at uniform arc-length spacing.
-fn resample_closed(points: &[(f64, f64)], spacing: f64) -> Vec<(f64, f64)> {
+pub(in crate::pipeline::vectorize) fn resample_closed(
+    points: &[(f64, f64)],
+    spacing: f64,
+) -> Vec<(f64, f64)> {
     let n = points.len();
     let mut cumulative = Vec::with_capacity(n + 1);
     cumulative.push(0.0);
@@ -299,7 +372,7 @@ fn resample_closed(points: &[(f64, f64)], spacing: f64) -> Vec<(f64, f64)> {
 }
 
 /// Gaussian-smooth a closed polyline (sigma in samples, cyclic kernel).
-fn gaussian_smooth_closed(
+pub(in crate::pipeline::vectorize) fn gaussian_smooth_closed(
     points: &[(f64, f64)],
     sigma: f64,
 ) -> Vec<(f64, f64)> {
