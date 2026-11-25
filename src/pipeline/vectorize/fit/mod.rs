@@ -12,6 +12,7 @@ use kurbo::{BezPath, PathEl, Point, Vec2};
 use super::driver::{Acceptance, PassDriver};
 use super::subpixel::SubpixelContour;
 
+pub(super) mod caps;
 mod corners;
 mod fallback;
 mod finish;
@@ -353,6 +354,11 @@ pub(super) fn trace_contour_driven(
         fitted,
         cap_handle_reach,
     );
+    if let Some(rt) = raster.filter(|_| !config.soft_source && !config.faithful)
+        && let Some(tags) = driver.tags()
+    {
+        driver.pending_caps = caps::detect(&fitted, &plan, tags, rt);
+    }
     contour_to_bezpath(&fitted)
 }
 

@@ -126,6 +126,14 @@ impl RasterTarget {
         1.0 / (*slope * std::f64::consts::TAU.sqrt())
     }
 
+    /// Whether the sampled pixel center exists in the original raster.
+    pub(super) fn contains_pixel_center(&self, p: Point) -> bool {
+        p.x >= 0.5
+            && p.y >= 0.5
+            && p.x <= self.w as f64 - 0.5
+            && p.y <= self.h as f64 - 0.5
+    }
+
     /// Bilinear coverage at a y-up point (pixel centers at integer + 0.5).
     pub(super) fn coverage(&self, x: f64, y_up: f64) -> f64 {
         let u = x - 0.5;
@@ -595,6 +603,56 @@ fn band_loss(band: &[BandPt], candidate: &[Point], ink_left: bool) -> f64 {
         s += e * e;
     }
     s / band.len() as f64
+}
+
+/// Score both flanks of a proposed cap against the original pixel band.
+/// Only their corner-side handles may move, toward the measured tangents.
+pub(super) fn cap_handles(
+    contour: &FittedContour,
+    prev: usize,
+    i: usize,
+    ends: [(Point, Vec2); 2],
+    rt: &RasterTarget,
+) -> Option<[Point; 2]> {
+    let ink_left = ink_is_left(rt, contour)?;
+    let polys = all_polylines(contour);
+    let fixed = polys
+        .iter()
+        .enumerate()
+        .filter_map(|(j, p)| (j != prev && j != i).then_some(p))
+        .collect::<Vec<_>>();
+    let old = [&polys[prev][..], &polys[i][..]].concat();
+    let band = collect_band(rt, &old, &fixed);
+    let base = band_loss(&band, &old, ink_left);
+    let [(a, fa), (b, fb)] = ends;
+    let mut left = contour.segs[prev];
+    let mut right = contour.segs[i];
+    let old_a = left[2];
+    let old_b = right[1];
+    let joint = right[0];
+    // Project each old handle toward the new flank at its existing
+    // reach. Limit the control displacement to eight source pixels.
+    // The opposite controls and anchors stay fixed during the search.
+    let towards = |p: Point, f: Vec2, h: Point| {
+        let delta = (p + f * joint.distance(h)) - h;
+        delta * (8. / delta.hypot().max(8.))
+    };
+    let da = towards(a, fa, old_a);
+    let db = towards(b, fb, old_b);
+    left[3] = a;
+    right[0] = b;
+    let score = |ta, tb| {
+        let mut l = left;
+        let mut r = right;
+        l[2] = old_a + da * ta;
+        r[1] = old_b + db * tb;
+        let mut pts = sample_cubic(&l);
+        pts.extend(sample_cubic(&r));
+        band_loss(&band, &pts, ink_left)
+    };
+    let ta = golden_min(|t| score(t, 0.), 0., 1.);
+    let tb = golden_min(|t| score(ta, t), 0., 1.);
+    (score(ta, tb) < base).then_some([old_a + da * ta, old_b + db * tb])
 }
 
 /// Band-loss-minimizing handle lengths for a cubic with fixed endpoints

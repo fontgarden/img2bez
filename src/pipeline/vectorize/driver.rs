@@ -1293,6 +1293,8 @@ impl Guard {
 
 /// Runs the post-fit passes of one contour.
 pub(crate) struct PassDriver {
+    /// Raster-confirmed corrections to apply after curve simplification.
+    pub(super) pending_caps: Vec<super::fit::caps::Cap>,
     /// Source deviation after every pass; present when recording.
     ledger: Option<ContourLedger>,
     /// Absent when the contour has no source boundary or the guard is
@@ -1323,6 +1325,7 @@ impl PassDriver {
         record: bool,
     ) -> Self {
         Self {
+            pending_caps: Vec::new(),
             ledger: record.then(|| ContourLedger::new(source, units_per_px)),
             guard: (guard_enabled() && source.len() >= 3)
                 .then(|| Guard::new(source, fit_tolerance)),
@@ -1347,6 +1350,7 @@ impl PassDriver {
     #[cfg(test)]
     pub(crate) fn unsourced() -> Self {
         Self {
+            pending_caps: Vec::new(),
             ledger: None,
             guard: None,
             units_per_px: 1.0,
@@ -1555,9 +1559,59 @@ impl PassDriver {
 
     /// The tags of the path after the last pass, when node identity
     /// reached it.
-    #[cfg(test)]
     pub(crate) fn tags(&self) -> Option<&ContourTags> {
         self.tags.as_ref()
+    }
+
+    pub(crate) fn has_pending_caps(&self) -> bool {
+        !self.pending_caps.is_empty()
+    }
+
+    /// Insert confirmed caps before grid fitting, once straightening can
+    /// no longer turn a real curved flank into a diagonal line.
+    pub(crate) fn cap_proposal(&self, path: &BezPath) -> Option<BezPath> {
+        if self.pending_caps.is_empty() {
+            return None;
+        }
+        let tags = self.tags.as_ref()?;
+        let mut shape = Shape::from_path(path)?;
+        let n = shape.segs.len();
+        if n != tags.node.len() {
+            return None;
+        }
+        let scale = |p: Point| (p.to_vec2() * self.units_per_px).to_point();
+        let mut changed = false;
+        // Insert from the end so original node indices remain valid.
+        for i in (0..n).rev() {
+            let Some(cap) = self
+                .pending_caps
+                .iter()
+                .find(|cap| cap.joint == tags.node[i].id)
+            else {
+                continue;
+            };
+            let prev = (i + shape.segs.len() - 1) % shape.segs.len();
+            if shape.is_line[i] || shape.is_line[prev] {
+                continue;
+            }
+            let neighbors =
+                [tags.node[(i + n - 1) % n].id, tags.node[(i + 1) % n].id];
+            let [a, b] = if neighbors == cap.neighbors {
+                cap.ends
+            } else if neighbors == [cap.neighbors[1], cap.neighbors[0]] {
+                [cap.ends[1], cap.ends[0]]
+            } else {
+                continue;
+            };
+            shape.segs[prev][2] = scale(a.1);
+            shape.segs[i][1] = scale(b.1);
+            shape.segs[prev][3] = scale(a.0);
+            shape.segs[i][0] = scale(b.0);
+            shape.segs.insert(i, line_seg(scale(a.0), scale(b.0)));
+            shape.is_line.insert(i, true);
+            changed = true;
+        }
+        changed.then(|| shape.to_path())
     }
 
     /// The ledger, when the driver recorded one.
@@ -1951,6 +2005,35 @@ mod tests {
             assert!(edits.line_to_curve.is_empty());
             assert!(edits.moved.iter().all(|&(_, d)| d < 1e-9));
         }
+    }
+
+    #[test]
+    fn cap_matches_node_ids_after_reversal_and_skips_a_missing_flank() {
+        let mut driver = recording_driver();
+        let path = super::super::fit::contour_to_bezpath(&circle_cubics());
+        let ends = [
+            (Point::new(300., 199.), Point::new(300., 180.)),
+            (Point::new(300., 201.), Point::new(300., 220.)),
+        ];
+        driver.pending_caps.push(super::super::fit::caps::Cap {
+            joint: nodes::NodeId(0),
+            neighbors: [nodes::NodeId(3), nodes::NodeId(1)],
+            ends,
+        });
+        let forward = driver.cap_proposal(&path).expect("forward cap");
+        let mut reversed = path.reverse_subpaths();
+        driver.path("reverse", Acceptance::Required, &path, &mut reversed);
+        let reverse = driver.cap_proposal(&reversed).expect("reversed cap");
+        for (proposal, start, end) in [
+            (forward, ends[0].0, ends[1].0),
+            (reverse, ends[1].0, ends[0].0),
+        ] {
+            let shape = Shape::from_path(&proposal).unwrap();
+            assert_eq!(shape.segs.len(), 5);
+            assert_eq!(shape.segs[0], line_seg(start, end));
+        }
+        driver.pending_caps[0].neighbors[0] = nodes::NodeId(10);
+        assert!(driver.cap_proposal(&reversed).is_none());
     }
 
     #[test]

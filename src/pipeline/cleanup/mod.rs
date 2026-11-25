@@ -106,6 +106,23 @@ pub(crate) fn process(
         },
     );
 
+    if let Some(per_contour) = drivers.as_deref_mut()
+        && per_contour.iter().any(|d| d.has_pending_caps())
+    {
+        let proposals = per_contour
+            .iter()
+            .zip(&result)
+            .map(|(d, p)| d.cap_proposal(p).unwrap_or_else(|| p.clone()))
+            .collect();
+        result = driver::run_paths(
+            Some(per_contour),
+            "recover_short_caps",
+            Acceptance::PerSegment,
+            &result,
+            |paths| constrain(paths, proposals),
+        );
+    }
+
     if config.grid > 0 {
         let grid = config.grid as f64;
         // Two-tier dyadic self-labeling snap when a coarser structure grid is

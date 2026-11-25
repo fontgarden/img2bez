@@ -334,3 +334,38 @@ percentage points of IoU), ampersand (+0.387), R (+0.163) and S (+0.046).
 No glyph gained or lost a visible component or counter. Mean corpus IoU rose
 from 97.1718% to 97.1757%. Two of the four scored lower on the existing
 outline-structure metric, which also compares the source's point construction.
+
+### Low-resolution Recursive C
+
+The source's six-unit terminal spans 2.1 input pixels at a 350 px render
+height and 3.0 at 500 px. Rounded shapes can have a short, level-looking run
+of pixels at their crown. To distinguish them, measure the ink coverage across
+each flank, then compare the observed tip against a flat cut, a pointed
+intersection, and a tangent circular round. A shallow bow of around 0.1 px
+can produce nearly the same raster as a flat, particularly at 350 px.
+
+When the evidence favors a flat, score the new edge and its two flanks against
+the input. Only the corner-side control of each flank may move. Apply the edit
+to the corresponding nodes after simplification and before grid snapping.
+Allowing the original corner split to replan the whole flank produced a cap
+but degraded the adjoining bowl in Newsreader Italic e.
+
+With the default two-unit output grid, Recursive C recovers six units of
+horizontal edge at 350 px and four at 500 px. Eight subpixel placements at
+each size gave one recovered flat at 350 and two at 500, including the
+original placement at both sizes. For matched negative controls, replace the
+source cap with a tangent quadratic round at three different setbacks and
+render each across those same placements. None of the 48 rounded controls
+acquired a flat.
+
+The corpus comparison replays the same 286 glyphs at each resolution against
+the tracer at `2289770`. Use the nonzero winding silhouette measure described
+above. At 350 px only Recursive Sans Casual A C improved (+0.165 percentage
+points of IoU). At 500 px the gains were Recursive C (+0.118), Recursive S
+(+0.158) and Newsreader 72pt Italic x (+0.086). The other 854 GLIFs were
+byte-identical, including every case at 700 px. No visible component or
+counter was gained or lost.
+
+The mean vertical error measured across C's source cap, with the traces
+aligned to the left ink edge, falls from 1.18 to 0.00 input pixels at 350 px
+and from 0.99 to 0.21 at 500 px. Both neighboring cubics survive.
