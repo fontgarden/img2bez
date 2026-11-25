@@ -6,6 +6,7 @@
 use kurbo::{Point, Vec2};
 
 use crate::model::geom::line_seg;
+use crate::pipeline::cleanup::snap::CORNER_HV_SNAP_DEG;
 
 use super::super::nodes::{Node, NodeKind};
 use super::fallback::fit_open_samples;
@@ -175,8 +176,12 @@ pub(in crate::pipeline::vectorize) fn section_fit_input(
     let last = samples.len() - 1;
     let start = corners.0.map_or(samples[0], |c| c.point);
     let end = corners.1.map_or(samples[last], |c| c.point);
-    let leaving = corners.0.and_then(|c| c.leaving);
-    let arriving = corners.1.and_then(|c| c.arriving);
+    // A reconstructed tangent gets the axis snap that `hv_handles` gives
+    // a corner handle later, so the section is fitted with the direction
+    // that the outline keeps.
+    let snap = |d: Vec2| axis_snap(d, CORNER_HV_SNAP_DEG);
+    let leaving = corners.0.and_then(|c| c.leaving).map(snap);
+    let arriving = corners.1.and_then(|c| c.arriving).map(snap);
     // The smoothed samples inside the zone of a reconstructed corner are
     // on the rounding, not on the section: the fit skips them.
     let lead = if leaving.is_some() { zone } else { 1 };
@@ -226,19 +231,20 @@ fn constrained_end_tangent(
         // the measured heading.
         SplitKind::ExtremumX => Vec2::new(0.0, raw.y.signum()), // vertical
         SplitKind::ExtremumY => Vec2::new(raw.x.signum(), 0.0), // horizontal
-        _ => {
-            // Free directions snap onto an axis within the band.
-            let slope = FREE_DIR_AXIS_SNAP_DEG.to_radians().tan();
-            if raw.x.abs() > raw.y.abs() && raw.y.abs() <= raw.x.abs() * slope {
-                Vec2::new(raw.x.signum(), 0.0)
-            } else if raw.y.abs() > raw.x.abs()
-                && raw.x.abs() <= raw.y.abs() * slope
-            {
-                Vec2::new(0.0, raw.y.signum())
-            } else {
-                raw
-            }
-        }
+        _ => axis_snap(raw, FREE_DIR_AXIS_SNAP_DEG),
+    }
+}
+
+/// `dir` (a unit vector) on the nearest axis when it is within `band_deg`
+/// of that axis; otherwise `dir`.
+fn axis_snap(dir: Vec2, band_deg: f64) -> Vec2 {
+    let slope = band_deg.to_radians().tan();
+    if dir.x.abs() > dir.y.abs() && dir.y.abs() <= dir.x.abs() * slope {
+        Vec2::new(dir.x.signum(), 0.0)
+    } else if dir.y.abs() > dir.x.abs() && dir.x.abs() <= dir.y.abs() * slope {
+        Vec2::new(0.0, dir.y.signum())
+    } else {
+        dir
     }
 }
 

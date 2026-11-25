@@ -7,12 +7,13 @@ use kurbo::{Point, Vec2};
 
 use crate::model::geom::line_seg;
 
+use super::reconstruct::distance_to_boundary;
 use super::{
-    CORNER_SLIVER_MAX_CHORD, CORNER_SLIVER_MAX_REACH, FittedContour,
-    HARMONIZE_MAX_SHIFT, MICRO_LINE_MAX_CHORD, MICRO_LINE_MAX_TURN,
-    SHORT_CUBIC_MAX_CHORD, SHORT_CUBIC_MAX_HANDLE,
-    SHORT_STRAIGHT_MAX_DEVIATION, SMOOTH_JOIN_MAX_DEG, STRAIGHT_MIN_CHORD,
-    SplitKind, angle_between, dist_pt, line_intersection, reduce_best_first,
+    ContourPlan, FittedContour, HARMONIZE_MAX_SHIFT, MICRO_LINE_MAX_CHORD,
+    MICRO_LINE_MAX_TURN, SAMPLE_SPACING, SHORT_CUBIC_MAX_CHORD,
+    SHORT_CUBIC_MAX_HANDLE, SHORT_STRAIGHT_MAX_DEVIATION, SMOOTH_JOIN_MAX_DEG,
+    SplitKind, angle_between, dist_pt, line_intersection,
+    reduce_best_first,
 };
 
 // ── Stage 5a: post-fit cleanup ───────────────────────────────────────
@@ -54,19 +55,22 @@ pub(super) fn merge_collinear_lines(contour: FittedContour) -> FittedContour {
     )
 }
 
-/// Replace a tiny curve squeezed between two lines with their sharp
-/// intersection: rasterization rounds sharp corners by a few pixels, and
-/// the source design has a corner there. A curve that passes through one
-/// of `rounds` (the midpoints of zones that corner detection read as
-/// designed rounds) stays a curve.
+/// Replace a curve between two lines with the intersection of the lines
+/// when the raster can have rounded that sharp corner into the curve: the
+/// test of the corner reconstruction (`reconstruct`). The intersection
+/// must be within `Rounding::corner_reach` of the turn of the two lines
+/// from the source boundary next to the curve; farther, the source has a
+/// drawn round there and the curve stays.
 pub(super) fn collapse_corner_slivers(
     contour: FittedContour,
-    rounds: &[Point],
+    plan: &ContourPlan,
 ) -> FittedContour {
     let n = contour.segs.len();
     if n < 3 {
         return contour;
     }
+    let boundary = &plan.boundary;
+    let zone = plan.rounding.smoothed_zone();
     let mut segs = Vec::with_capacity(n);
     let mut is_line = Vec::with_capacity(n);
     let mut joint_kind = Vec::with_capacity(n);
@@ -80,59 +84,33 @@ pub(super) fn collapse_corner_slivers(
         if contour.is_line[i] || !contour.is_line[p] || !contour.is_line[nx] {
             continue;
         }
-        let chord = (contour.segs[i][3] - contour.segs[i][0]).hypot();
-        if chord > CORNER_SLIVER_MAX_CHORD {
+        let (before, after) = (contour.segs[p], contour.segs[nx]);
+        let Some(d) =
+            line_intersection(before[0], before[3], after[3], after[0])
+        else {
             continue;
-        }
-        // The control polygon's bounding box holds the curve; a round's
-        // midpoint inside it (with one pixel of fit tolerance) means the
-        // curve draws that round.
+        };
+        let (arriving, leaving) = (before[3] - before[0], after[3] - after[0]);
+        let turn = arriving.cross(leaving).atan2(arriving.dot(leaving));
+        // The boundary samples next to the curve: those within the curve
+        // chord and the rounding zone of the sample nearest to its middle.
         let seg = &contour.segs[i];
-        let (lo, hi) = seg.iter().fold(
-            (
-                Point::new(f64::MAX, f64::MAX),
-                Point::new(f64::MIN, f64::MIN),
-            ),
-            |(lo, hi), p| {
-                (
-                    Point::new(lo.x.min(p.x), lo.y.min(p.y)),
-                    Point::new(hi.x.max(p.x), hi.y.max(p.y)),
-                )
-            },
-        );
-        let holds_round = rounds.iter().any(|r| {
-            r.x >= lo.x - 1.0
-                && r.x <= hi.x + 1.0
-                && r.y >= lo.y - 1.0
-                && r.y <= hi.y + 1.0
-        });
-        if holds_round {
+        let mid = ((seg[0].to_vec2()
+            + (seg[1].to_vec2() + seg[2].to_vec2()) * 3.0
+            + seg[3].to_vec2())
+            / 8.0)
+            .to_point();
+        let Some(center) = (0..boundary.len()).min_by(|&a, &b| {
+            let da = (Point::new(boundary[a].0, boundary[a].1) - mid).hypot2();
+            let db = (Point::new(boundary[b].0, boundary[b].1) - mid).hypot2();
+            da.total_cmp(&db)
+        }) else {
             continue;
-        }
-        // A line shorter than the free-standing minimum with no corner at
-        // either end was accepted only as a flat between drawn rounds
-        // (`runs::between_tight_rounds`); its rounds are not slivers.
-        let round_flat = |l: usize| {
-            let m = (l + 1) % n;
-            (contour.segs[l][3] - contour.segs[l][0]).hypot()
-                < STRAIGHT_MIN_CHORD
-                && contour.joint_kind[l] != SplitKind::Corner
-                && contour.joint_kind[m] != SplitKind::Corner
         };
-        if round_flat(p) || round_flat(nx) {
-            continue;
-        }
-        let d = match line_intersection(
-            contour.segs[p][0],
-            contour.segs[p][3],
-            contour.segs[nx][3],
-            contour.segs[nx][0],
-        ) {
-            Some(d) => d,
-            None => continue,
-        };
-        let mid = contour.segs[i][0].midpoint(contour.segs[i][3]);
-        if (d - mid).hypot() > CORNER_SLIVER_MAX_REACH {
+        let chord = (seg[3] - seg[0]).hypot();
+        let half = zone + (chord / SAMPLE_SPACING).ceil() as usize;
+        let gap = distance_to_boundary(boundary, center, half, d);
+        if gap > plan.rounding.corner_reach(turn) {
             continue;
         }
         skip[i] = true;
