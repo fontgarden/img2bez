@@ -37,6 +37,14 @@ pub fn resolve_threshold(img: &GrayImage, config: &TraceOptions) -> u8 {
 /// The Otsu threshold level of an 8-bit grayscale image: the level that
 /// maximizes the between-class variance of the two pixel classes.
 ///
+/// Every level in an empty gap of the histogram gives the same split, so
+/// the variance has a plateau there. A bilevel image (only 0 and 255) is
+/// one plateau from 0 to 254. The level returned is the middle of the
+/// plateau: the tracer's iso-level `level + 0.5` then sits halfway between
+/// the darkest and the lightest class, which puts the edge of a bilevel
+/// image on the pixel boundary. The first level of the plateau (0 for a
+/// bilevel image) would move every edge half a pixel into the ink.
+///
 /// Counts and sums are 64-bit, so an image of any size is safe.
 pub(crate) fn otsu_level(img: &GrayImage) -> u8 {
     let mut histogram = [0u64; 256];
@@ -54,7 +62,8 @@ pub(crate) fn otsu_level(img: &GrayImage) -> u8 {
     let mut background_sum = 0f64;
     let mut background_weight = 0u64;
     let mut largest_variance = 0f64;
-    let mut best_level = 0u8;
+    // First and last level of the plateau of the largest variance.
+    let (mut best_first, mut best_last) = (0usize, 0usize);
     for (level, &count) in histogram.iter().enumerate() {
         background_weight += count;
         if background_weight == 0 {
@@ -73,8 +82,37 @@ pub(crate) fn otsu_level(img: &GrayImage) -> u8 {
             * (background_mean - foreground_mean).powi(2);
         if variance > largest_variance {
             largest_variance = variance;
-            best_level = level as u8;
+            best_first = level;
+            best_last = level;
+        } else if count == 0 && best_last + 1 == level {
+            // An empty level leaves the split, and the variance, unchanged.
+            best_last = level;
         }
     }
-    best_level
+    ((best_first + best_last) / 2) as u8
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::Luma;
+
+    #[test]
+    fn bilevel_image_thresholds_at_the_midpoint() {
+        let img = GrayImage::from_fn(40, 40, |x, _| {
+            Luma([if x < 20 { 0 } else { 255 }])
+        });
+        assert_eq!(otsu_level(&img), 127);
+        let img = GrayImage::from_fn(40, 40, |x, _| {
+            Luma([if x < 10 { 20 } else { 220 }])
+        });
+        assert_eq!(otsu_level(&img), 119);
+    }
+
+    #[test]
+    fn anti_aliased_ramp_keeps_the_otsu_level() {
+        // Every level occupied: no plateau, the plain Otsu maximum.
+        let img = GrayImage::from_fn(256, 4, |x, _| Luma([x as u8]));
+        assert_eq!(otsu_level(&img), 127);
+    }
 }
