@@ -582,13 +582,29 @@ pub fn write_into_ufo(
     let mut placed = placed.clone();
     placed.outline.fix_directions();
     let glyph = ufo::to_glyph(glyph_name, &placed, codepoints)?;
-    if ufo_path.join("glyphs").join("contents.plist").exists() {
-        // Existing font: touch only this glyph's files.
+    if ufo_path.exists() {
         return ufo::write_glyph_surgical(ufo_path, &glyph);
     }
-    let mut font = ufo::open_or_create_font(ufo_path, metrics)?;
-    font.default_layer_mut().insert_glyph(glyph);
-    font.save(ufo_path)?;
+    // Publish a complete new font in one rename. If a concurrent writer
+    // created it first, insert this glyph through the locked update path.
+    let parent = ufo_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let staging = tempfile::tempdir_in(parent)?;
+    let staged =
+        staging.path().join(ufo_path.file_name().ok_or_else(|| {
+            TraceError::UfoWrite("missing UFO filename".into())
+        })?);
+    let mut font = ufo::open_or_create_font(&staged, metrics)?;
+    font.default_layer_mut().insert_glyph(glyph.clone());
+    font.save(&staged)?;
+    if let Err(error) = std::fs::rename(&staged, ufo_path) {
+        if ufo_path.is_dir() {
+            return ufo::write_glyph_surgical(ufo_path, &glyph);
+        }
+        return Err(error.into());
+    }
     Ok(())
 }
 

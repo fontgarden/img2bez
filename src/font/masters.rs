@@ -82,21 +82,26 @@ pub fn read_masters(designspace: &Path) -> Result<Vec<MasterRef>, TraceError> {
     let doc = norad::designspace::DesignSpaceDocument::load(designspace)
         .map_err(|e| TraceError::Designspace(e.to_string()))?;
     let dir = designspace.parent().unwrap_or_else(|| Path::new("."));
-    Ok(doc
-        .sources
+    doc.sources
         .iter()
         .map(|s| {
+            if let Some(layer) = &s.layer {
+                return Err(TraceError::Designspace(format!(
+                    "source {} selects unsupported UFO layer {layer:?}",
+                    s.filename
+                )));
+            }
             let name = s
                 .stylename
                 .clone()
                 .or_else(|| s.name.clone())
                 .unwrap_or_else(|| s.filename.clone());
-            MasterRef {
+            Ok(MasterRef {
                 name,
                 ufo_path: dir.join(&s.filename),
-            }
+            })
         })
-        .collect())
+        .collect()
 }
 
 /// Read a master UFO's vertical zones (and a `FontMetrics`). Missing fields
@@ -118,7 +123,7 @@ pub fn read_zones(ufo: &Path) -> Result<VerticalZones, TraceError> {
 /// Scaffold a new variable font: write a `.designspace` plus one empty UFO per
 /// master (each with `zones` as its metrics). `masters` is `(style name, axis
 /// tag, position)`; the first master's axis tag defines the single axis and the
-/// first position is the default. Errors if the designspace exists unless
+/// first position is the default. Errors if any output exists unless
 /// `force`.
 pub fn create_font(
     designspace: &Path,
@@ -132,13 +137,38 @@ pub fn create_font(
     if masters.is_empty() {
         return Err(TraceError::Designspace("no masters given".into()));
     }
-    if designspace.exists() && !force {
-        return Err(TraceError::Designspace(format!(
-            "{} already exists (use --force to overwrite)",
-            designspace.display()
-        )));
-    }
     let dir = designspace.parent().unwrap_or_else(|| Path::new("."));
+    let family_slug = slug(family);
+    let filenames: Vec<_> = masters
+        .iter()
+        .map(|(name, _, _)| format!("{family_slug}-{}.ufo", slug(name)))
+        .collect();
+    let mut output_names = std::collections::HashSet::new();
+    for path in std::iter::once(designspace.to_path_buf())
+        .chain(filenames.iter().map(|name| dir.join(name)))
+    {
+        // Reserve names case-insensitively so the scaffold is portable.
+        if !output_names.insert(
+            path.file_name().map(|s| s.to_string_lossy().to_lowercase()),
+        ) {
+            return Err(TraceError::Designspace(format!(
+                "duplicate output path {}",
+                path.display()
+            )));
+        }
+        if !force {
+            match std::fs::symlink_metadata(&path) {
+                Ok(_) => {
+                    return Err(TraceError::Designspace(format!(
+                        "{} already exists (use --force to overwrite)",
+                        path.display()
+                    )));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(TraceError::Designspace(e.to_string())),
+            }
+        }
+    }
     std::fs::create_dir_all(dir)
         .map_err(|e| TraceError::Designspace(e.to_string()))?;
 
@@ -166,8 +196,7 @@ pub fn create_font(
     )
     .map_err(|_| TraceError::Designspace("units-per-em must be > 0".into()))?;
 
-    for (name, _tag, pos) in masters {
-        let filename = format!("{}-{}.ufo", slug(family), slug(name));
+    for ((name, _tag, pos), filename) in masters.iter().zip(filenames) {
         let ufo_path = dir.join(&filename);
         let mut font = norad::Font::new();
         font.font_info.family_name = Some(family.to_string());

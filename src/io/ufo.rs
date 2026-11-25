@@ -168,6 +168,10 @@ pub fn write_glyph_surgical(
     ufo_path: &Path,
     glyph: &Glyph,
 ) -> Result<(), TraceError> {
+    // Every UFO has a metainfo file. Its identity stays stable across glyph
+    // and index replacements, so independent writers can lock the same file.
+    let lock = std::fs::File::open(ufo_path.join("metainfo.plist"))?;
+    fs2::FileExt::lock_exclusive(&lock)?;
     let glyphs_dir = ufo_path.join("glyphs");
     let contents_path = glyphs_dir.join("contents.plist");
     let mut contents: plist::Dictionary = plist::from_file(&contents_path)
@@ -214,12 +218,17 @@ pub fn write_glyph_surgical(
     }
     if existing.is_none() {
         contents.insert(name, plist::Value::String(file_name.clone()));
-        plist::to_file_xml(&contents_path, &contents).map_err(|e| {
+        let mut index = tempfile::NamedTempFile::new_in(&glyphs_dir)?;
+        plist::to_writer_xml(index.as_file_mut(), &contents).map_err(|e| {
             TraceError::UfoWrite(format!(
                 "write {}: {e}",
                 contents_path.display()
             ))
         })?;
+        index.as_file().set_permissions(
+            std::fs::metadata(&contents_path)?.permissions(),
+        )?;
+        index.persist(&contents_path).map_err(|e| write_error(&e))?;
     }
     Ok(())
 }
@@ -375,6 +384,32 @@ mod surgical_tests {
         let font = norad::Font::load(&ufo).unwrap();
         assert_eq!(font.get_glyph("A").unwrap().width, 700.0);
         assert_eq!(font.get_glyph("a_").unwrap().width, 111.0);
+    }
+
+    #[test]
+    fn concurrent_additions_keep_every_glyph() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Concurrent.ufo");
+        let ready = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for i in 0..8 {
+                let (ready, path) = (&ready, &path);
+                scope.spawn(move || {
+                    let placed =
+                        PlacedGlyph::new(Outline { contours: vec![] }, 500.0);
+                    ready.wait();
+                    crate::write_into_ufo(
+                        &format!("g{i}"),
+                        &[],
+                        &placed,
+                        path,
+                        &FontMetrics::default(),
+                    )
+                    .unwrap();
+                });
+            }
+        });
+        assert_eq!(norad::Font::load(path).unwrap().default_layer().len(), 8);
     }
 
     #[test]
