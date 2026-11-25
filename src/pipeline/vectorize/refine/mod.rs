@@ -817,6 +817,9 @@ mod tests {
             segs: (0..n).map(|j| line_seg(pts[j], pts[(j + 1) % n])).collect(),
             is_line: vec![true; n],
             joint_kind: vec![SplitKind::Corner; n],
+            node: crate::pipeline::vectorize::nodes::selected_nodes(
+                &vec![SplitKind::Corner; n],
+            ),
         }
     }
 

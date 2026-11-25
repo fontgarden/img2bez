@@ -329,6 +329,7 @@ pub(crate) fn finish_trace(
     };
     if let Some(drivers) = &drivers {
         vectorize::driver::emit_guard(drivers);
+        vectorize::driver::emit_structure(drivers);
     }
     let ledgers: Vec<vectorize::oracle::ContourLedger> = drivers
         .into_iter()

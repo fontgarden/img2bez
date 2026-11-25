@@ -562,10 +562,12 @@ fn try_flat(
         }
     }
     Some((
+        // The pass driver assigns the node records.
         FittedContour {
             segs,
             is_line,
             joint_kind,
+            node: Vec::new(),
         },
         loss_flat / incumbent.max(1e-9),
     ))

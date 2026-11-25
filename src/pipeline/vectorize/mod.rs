@@ -11,6 +11,7 @@ pub(crate) mod boundary;
 pub(crate) mod driver;
 pub mod fit;
 pub mod joint;
+pub(crate) mod nodes;
 pub(crate) mod oracle;
 pub mod refine;
 pub mod subpixel;
