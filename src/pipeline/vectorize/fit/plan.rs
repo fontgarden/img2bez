@@ -3,6 +3,7 @@
 
 //! Stages 1-3 of tracing: resampling, smoothing, and structure planning.
 
+use super::corners::short_axis_cap;
 use crate::pipeline::vectorize::subpixel::SubpixelContour;
 
 use super::corners::{
@@ -66,7 +67,7 @@ pub(in crate::pipeline::vectorize) fn plan_contour(
         rounding,
         rounds,
         mut splits,
-        line_sections,
+        mut line_sections,
         extra,
         ..
     }) = detect_structure(contour, config, raster, edge_softness)
@@ -74,6 +75,39 @@ pub(in crate::pipeline::vectorize) fn plan_contour(
         return PlanOutcome::TooSmall;
     };
     let n = smoothed.len();
+    // Sampling and Gaussian smoothing can merge the two corners of a
+    // narrow terminal. Recover it before spacing the neighboring extrema.
+    let mut cap_corners = Vec::new();
+    if raster.is_some() && !config.soft_source {
+        for pos in 0..splits.len() {
+            let corner = splits[pos];
+            if corner.kind != SplitKind::Corner {
+                continue;
+            }
+            let Some(cap) = short_axis_cap(&resampled, corner.idx) else {
+                continue;
+            };
+            // Preserve previously planned runs and nearby corners or rounds.
+            if line_sections
+                .iter()
+                .any(|&(a, b)| a == corner.idx || b == corner.idx)
+                || splits.iter().any(|s| {
+                    let d = (s.idx + n - corner.idx) % n;
+                    d != 0 && d.min(n - d) <= SPLIT_SNAP_SAMPLES
+                })
+            {
+                continue;
+            }
+            let [(a, _), (b, _)] = cap;
+            splits[pos].idx = a;
+            splits.push(Split {
+                idx: b,
+                kind: SplitKind::Corner,
+            });
+            line_sections.push((a, b));
+            cap_corners.extend(cap);
+        }
+    }
     // An extremum on a designed round marks the round as a corner split
     // would, so it keeps the corner standoff against other extrema.
     let in_round = |i: usize| {
@@ -141,6 +175,7 @@ pub(in crate::pipeline::vectorize) fn plan_contour(
     PlanOutcome::Plan(ContourPlan {
         smoothed,
         boundary: resampled,
+        cap_corners,
         rounding,
         splits,
         line_sections,

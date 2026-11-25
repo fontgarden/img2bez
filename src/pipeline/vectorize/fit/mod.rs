@@ -367,6 +367,8 @@ pub(super) struct ContourPlan {
     /// The filters that round the corners of `smoothed` and `boundary`.
     pub(super) rounding: Rounding,
     pub(super) splits: Vec<Split>,
+    /// Corners reconstructed from a narrow axis-aligned terminal.
+    pub(super) cap_corners: Vec<(usize, CornerFit)>,
     pub(super) line_sections: Vec<(usize, usize)>,
 }
 

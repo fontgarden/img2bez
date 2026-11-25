@@ -304,3 +304,33 @@ about 4.2 pixels at this size. It lies well inside the corrected canvas.
 The planner selects a single corner between two curves there. This is a
 candidate for investigating how the planner distinguishes a tiny authored
 flat from a rounded corner.
+
+### Recursive Sans Casual A, capital C
+
+At 700 px the lower-right terminal ends in a horizontal edge 4.2 pixels wide.
+Boundary smoothing could collapse its two corners to one, leaving a pointed
+tip. The planner now checks the boundary before smoothing for a short level
+edge between steep flanks. Where the samples support it, the two flank
+intersections define the ends of a line. This check applies to horizontal and
+vertical edges on clean raster inputs.
+
+To evaluate this change, replay the 286 wide-corpus inputs at the default
+settings. Compare filled reference and traced outlines using the nonzero
+winding rule so overlapping ink stays filled. For the reported silhouette
+IoU, render at a common scale with the reference's longer dimension at 560 px
+and align ink bounding-box centers. Inspect the terminal separately at the
+original input scale: whole-glyph IoU alone can hide a four-pixel detail.
+
+On this C the default output grid produces a four-unit flat against six units
+in the source. With snapping disabled it measures 5.855 units. On the default
+grid, aligning the left ink bounds and measuring the top edge over the source
+cap gives a mean vertical gap of 0.37 input pixels, down from 1.26. At 350
+and 500 px the trace still produces a single corner. At 900 and 1000 px the
+new plan also recovers the horizontal edge.
+
+Four of 286 visible silhouettes improved and the other 282 GLIFs were
+byte-identical. All four changes were in Recursive Sans Casual A: C (+0.541
+percentage points of IoU), ampersand (+0.387), R (+0.163) and S (+0.046).
+No glyph gained or lost a visible component or counter. Mean corpus IoU rose
+from 97.1718% to 97.1757%. Two of the four scored lower on the existing
+outline-structure metric, which also compares the source's point construction.

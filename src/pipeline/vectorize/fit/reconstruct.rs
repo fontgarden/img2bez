@@ -479,6 +479,11 @@ pub(in crate::pipeline::vectorize) fn reconstruct_corners(
             if split.kind != SplitKind::Corner {
                 return None;
             }
+            if let Some((_, fit)) =
+                plan.cap_corners.iter().find(|(i, _)| *i == split.idx)
+            {
+                return Some(*fit);
+            }
             let prev = (si + ns - 1) % ns;
             let c = split.idx;
             let raw = Point::new(plan.boundary[c].0, plan.boundary[c].1);
@@ -694,6 +699,7 @@ mod tests {
                     edge_sigma,
                 },
                 splits: Vec::new(),
+                cap_corners: Vec::new(),
                 line_sections: Vec::new(),
             };
             super::super::finish::collapse_corner_slivers(

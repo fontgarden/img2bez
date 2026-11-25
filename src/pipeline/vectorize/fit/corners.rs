@@ -559,6 +559,118 @@ pub(super) fn detect_corners(
     keep
 }
 
+/// A short axis-aligned plateau at a corner, with two distinct, steep
+/// flanks that retreat to the same side. Work on the unsmoothed contour:
+/// even a one-pixel Gaussian can erase the plateau between its corners.
+pub(super) fn short_axis_cap(
+    boundary: &[(f64, f64)],
+    corner: usize,
+) -> Option<[(usize, super::reconstruct::CornerFit); 2]> {
+    use super::reconstruct::CornerFit;
+    use kurbo::{Point, Vec2};
+    let n = boundary.len();
+    // An end model needs six samples of flank on each side. Avoid
+    // revisiting a flank from the other side on tiny closed contours.
+    if n <= 2 * (super::SPLIT_SNAP_SAMPLES + 6) {
+        return None;
+    }
+    let idx = |d: isize| (corner as isize + d).rem_euclid(n as isize) as usize;
+    for vertical in [false, true] {
+        let at = |d| {
+            let (x, y) = boundary[idx(d)];
+            if vertical {
+                Point::new(y, x)
+            } else {
+                Point::new(x, y)
+            }
+        };
+        // The smoothed turn peak lies inside the cap or at most one
+        // sample outside. Search back by the corner detection window.
+        for a in -(CORNER_WINDOW as isize)..=1 {
+            // Require two full sample intervals at nearly constant height.
+            // The iso-crossings of a clean AA edge agree to a small
+            // fraction of a pixel. Larger departures suggest a round.
+            const LEVEL_TOLERANCE: f64 = 0.04;
+            let level = at(a).y;
+            if (at(a - 1).y - level).abs() <= LEVEL_TOLERANCE {
+                continue;
+            }
+            let mut b = a;
+            while b - a < super::SPLIT_SNAP_SAMPLES as isize
+                && (at(b + 1).y - level).abs() <= LEVEL_TOLERANCE
+            {
+                b += 1;
+            }
+            if !(2..super::SPLIT_SNAP_SAMPLES as isize).contains(&(b - a))
+                || b < -1
+            {
+                continue;
+            }
+            let level = (level + at(b).y) * 0.5;
+            let end = |k: isize, step: isize| {
+                // Start two samples outside the plateau to clear the
+                // antialiased join and measure four pixels of flank.
+                let inner = at(k + 2 * step);
+                let outer = at(k + 6 * step);
+                let flank = outer - inner;
+                if flank.hypot() <= f64::EPSILON {
+                    return None;
+                }
+                let flank = flank.normalize();
+                // A shallow flank could be the crown of a smooth arc.
+                if flank.y.abs() < 0.65 {
+                    return None;
+                }
+                let point = inner + flank * ((level - inner.y) / flank.y);
+                let distance = (point - at(k)).hypot();
+                // The intersection must fall within the two-sample
+                // transition, and the adjacent sample must already
+                // have departed from the plateau in that direction.
+                if distance > 1.9 || (at(k + step).y - level) * flank.y < 0.09 {
+                    return None;
+                }
+                let i = if (point - at(k + step)).hypot() < distance {
+                    idx(k + step)
+                } else {
+                    idx(k)
+                };
+                Some((i, point, flank))
+            };
+            let (Some((i, p, u)), Some((j, q, v))) = (end(a, -1), end(b, 1))
+            else {
+                continue;
+            };
+            if u.y * v.y <= 0.0 || (q.x - p.x) * (at(b).x - at(a).x) <= 0.0 {
+                continue;
+            }
+            let world =
+                |d: Vec2| if vertical { Vec2::new(d.y, d.x) } else { d };
+            // Both intersections lie on the fitted level, and the signed
+            // x-length passed the orientation check above.
+            let line = world(Vec2::new((q.x - p.x).signum(), 0.0));
+            return Some([
+                (
+                    i,
+                    CornerFit {
+                        point: world(p.to_vec2()).to_point(),
+                        arriving: Some(world(-u)),
+                        leaving: Some(line),
+                    },
+                ),
+                (
+                    j,
+                    CornerFit {
+                        point: world(q.to_vec2()).to_point(),
+                        arriving: Some(line),
+                        leaving: Some(world(v)),
+                    },
+                ),
+            ]);
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::{PlanOutcome, SplitKind, plan_contour};
@@ -639,6 +751,55 @@ mod tests {
                 (x - tip.0).hypot(y - tip.1) <= radius
             })
             .count()
+    }
+
+    #[test]
+    fn short_flat_between_curved_flanks_survives_planning() {
+        for vertical in [false, true] {
+            let img = render(|x, y| {
+                let (x, y) = if vertical { (y, x) } else { (x, y) };
+                let depth = y - 60.2;
+                // The slopes and curvature differ on the two flanks.
+                (0.0..=65.0).contains(&depth)
+                    && x >= 120.3 - 0.65 * depth - 0.009 * depth * depth
+                    && x <= 124.5 + 0.25 * depth - 0.007 * depth * depth
+            });
+            let raster = RasterTarget::new(&img, false, 1.0);
+            let contours = extract_iso_contours(&img, 127, false, 4.0);
+            let PlanOutcome::Plan(plan) = plan_contour(
+                &contours[0],
+                &crate::TraceOptions::default(),
+                Some(&raster),
+                raster.edge_softness(&contours),
+            ) else {
+                panic!("the capped shape should have a plan")
+            };
+            let fits = super::super::plan_corner_fits(&plan);
+            let has_cap = plan.line_sections.iter().any(|(a, b)| {
+                let endpoint = |idx| {
+                    plan.splits
+                        .iter()
+                        .position(|s| s.idx == idx)
+                        .and_then(|i| fits[i])
+                        .map(|f| f.point)
+                };
+                let (Some(p), Some(q)) = (endpoint(*a), endpoint(*b)) else {
+                    return false;
+                };
+                let expected = |along| {
+                    if vertical {
+                        kurbo::Point::new(60.2, H as f64 - along)
+                    } else {
+                        kurbo::Point::new(along, H as f64 - 60.2)
+                    }
+                };
+                let close =
+                    |v: kurbo::Point, w: kurbo::Point| v.distance(w) < 0.6;
+                (close(p, expected(120.3)) && close(q, expected(124.5)))
+                    || (close(q, expected(120.3)) && close(p, expected(124.5)))
+            });
+            assert!(has_cap, "missing reconstructed cap (vertical={vertical})");
+        }
     }
 
     #[test]
