@@ -168,9 +168,7 @@ pub(super) fn weld_convex_tips(
             } else {
                 contour.segs[nx][0] = d;
             }
-            contour.segs.remove(i);
-            contour.is_line.remove(i);
-            contour.joint_kind.remove(i);
+            contour.remove_segment(i);
             let j = if i < nx { i } else { 0 };
             contour.joint_kind[j] = SplitKind::Corner;
             welded = true;

@@ -54,10 +54,7 @@ pub(in crate::pipeline::vectorize) struct Detections {
 /// structure (corners, straight runs, extrema, inflections).
 pub(in crate::pipeline::vectorize) fn plan_contour(
     contour: &SubpixelContour,
-    smoothing: f64,
-    corner_deg: f64,
-    corner_smear: bool,
-    soft_source: bool,
+    config: &crate::TraceOptions,
     raster: Option<&crate::pipeline::vectorize::refine::RasterTarget>,
     edge_softness: f64,
 ) -> PlanOutcome {
@@ -72,15 +69,7 @@ pub(in crate::pipeline::vectorize) fn plan_contour(
         line_sections,
         extra,
         ..
-    }) = detect_structure(
-        contour,
-        smoothing,
-        corner_deg,
-        corner_smear,
-        soft_source,
-        raster,
-        edge_softness,
-    )
+    }) = detect_structure(contour, config, raster, edge_softness)
     else {
         return PlanOutcome::TooSmall;
     };
@@ -164,13 +153,12 @@ pub(in crate::pipeline::vectorize) fn plan_contour(
 /// contour has too few samples to plan.
 pub(in crate::pipeline::vectorize) fn detect_structure(
     contour: &SubpixelContour,
-    smoothing: f64,
-    corner_deg: f64,
-    corner_smear: bool,
-    soft_source: bool,
+    config: &crate::TraceOptions,
     raster: Option<&crate::pipeline::vectorize::refine::RasterTarget>,
     edge_softness: f64,
 ) -> Option<Detections> {
+    let corner_deg = config.corner_threshold_deg;
+    let head = crate::ml::heads::Head::for_trace(config);
     let resampled = resample_closed(&contour.points, SAMPLE_SPACING);
     let n = resampled.len();
     if n < 12 {
@@ -179,7 +167,7 @@ pub(in crate::pipeline::vectorize) fn detect_structure(
     // Stage 1: adaptive smoothing — escalate sigma until the boundary
     // reads as clean type geometry. Clamp: `smoothing` is a public field;
     // zero would NaN the kernel, huge would overflow it.
-    let mut sigma = (SMOOTH_SIGMA * smoothing).clamp(0.05, 50.0);
+    let mut sigma = (SMOOTH_SIGMA * config.smoothing).clamp(0.05, 50.0);
     let mut smoothed = gaussian_smooth_closed(&resampled, sigma);
     let mut turns = vertex_turns(&smoothed);
     // A closed loop turns by 2*pi in total, so the mean absolute turn of
@@ -207,10 +195,10 @@ pub(in crate::pipeline::vectorize) fn detect_structure(
     let mut corners = detect_corners(
         &turns,
         &smoothed,
-        n,
+        head,
         corner_deg,
         sigma,
-        corner_smear,
+        config.corner_smear,
         CORNER_WINDOW,
     );
     // The raster spreads the turn of a corner before the smoothing does:
@@ -225,10 +213,10 @@ pub(in crate::pipeline::vectorize) fn detect_structure(
     let added: Vec<usize> = detect_corners(
         &turns,
         &smoothed,
-        n,
+        head,
         corner_deg,
         turn_sigma,
-        corner_smear,
+        config.corner_smear,
         wide_window,
     )
     .into_iter()
@@ -247,7 +235,7 @@ pub(in crate::pipeline::vectorize) fn detect_structure(
     }
     // Soft photographic sources keep their tight ink rounds smooth: the
     // rounding is wear, not a designed vertex.
-    let (brackets, rounds) = if soft_source {
+    let (brackets, rounds) = if config.soft_source {
         (Vec::new(), Vec::new())
     } else {
         detect_round_corner_brackets(

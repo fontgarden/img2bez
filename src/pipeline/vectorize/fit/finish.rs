@@ -12,8 +12,7 @@ use super::{
     ContourPlan, FittedContour, HARMONIZE_MAX_SHIFT, MICRO_LINE_MAX_CHORD,
     MICRO_LINE_MAX_TURN, SAMPLE_SPACING, SHORT_CUBIC_MAX_CHORD,
     SHORT_CUBIC_MAX_HANDLE, SHORT_STRAIGHT_MAX_DEVIATION, SMOOTH_JOIN_MAX_DEG,
-    SplitKind, angle_between, dist_pt, line_intersection,
-    reduce_best_first,
+    SplitKind, angle_between, dist_pt, line_intersection, reduce_best_first,
 };
 
 // ── Stage 5a: post-fit cleanup ───────────────────────────────────────
@@ -48,9 +47,7 @@ pub(super) fn merge_collinear_lines(contour: FittedContour) -> FittedContour {
             let p = (i + contour.segs.len() - 1) % contour.segs.len();
             let merged = line_seg(contour.segs[p][0], contour.segs[i][3]);
             contour.segs[p] = merged;
-            contour.segs.remove(i);
-            contour.is_line.remove(i);
-            contour.joint_kind.remove(i);
+            contour.remove_segment(i);
         },
     )
 }
@@ -191,9 +188,7 @@ pub(super) fn collapse_micro_lines(contour: FittedContour) -> FittedContour {
             let weld = contour.segs[i][0].midpoint(contour.segs[i][3]);
             contour.segs[p][3] = weld;
             contour.segs[nx][0] = weld;
-            contour.segs.remove(i);
-            contour.is_line.remove(i);
-            contour.joint_kind.remove(i);
+            contour.remove_segment(i);
         },
     )
 }

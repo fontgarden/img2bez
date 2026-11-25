@@ -149,15 +149,8 @@ pub(crate) fn trace_masters_joint(
     for ci in 0..c0 {
         let mut plans: Vec<ContourPlan> = Vec::with_capacity(nm);
         for (mi, m) in masters.iter().enumerate() {
-            match fit::plan_contour(
-                &sets[mi][ci],
-                m.config.smoothing,
-                m.config.corner_threshold_deg,
-                m.config.corner_smear,
-                m.config.soft_source,
-                None,
-                softness[mi],
-            ) {
+            match fit::plan_contour(&sets[mi][ci], m.config, None, softness[mi])
+            {
                 PlanOutcome::Plan(p) => plans.push(p),
                 _ => return Err(JointError::Degenerate),
             }

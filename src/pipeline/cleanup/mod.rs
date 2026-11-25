@@ -54,8 +54,9 @@ pub(crate) fn process(
         );
     }
 
-    // Faithful mode: the contour is the truth; no design cleanup.
-    if config.faithful {
+    // Winding reversal preserves the fitted spline. The remaining passes
+    // may replace cubics with lines or break curvature continuity.
+    if config.faithful || config.mode == crate::TraceMode::SmoothG2 {
         return result;
     }
 

@@ -1093,9 +1093,13 @@ mod tests {
     fn candidates(img: &GrayImage) -> (Vec<Candidate>, u32) {
         let contours = extract_iso_contours(img, 127, false, 4.0);
         let scale = Scale::measure(img, 127, false, &contours, 1.0);
-        let det =
-            detect_structure(&contours[0], 1.0, 12.0, false, false, None, 0.5)
-                .unwrap();
+        let det = detect_structure(
+            &contours[0],
+            &crate::TraceOptions::default(),
+            None,
+            0.5,
+        )
+        .unwrap();
         let input =
             RingInput::new(&det, Vec::new(), &scale, scale.contours[0].noise);
         (generate(&input), img.width())

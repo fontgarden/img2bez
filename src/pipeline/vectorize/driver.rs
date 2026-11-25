@@ -1927,10 +1927,7 @@ mod tests {
         let path = super::super::fit::trace_contour_driven(
             &contour,
             0.5,
-            1.0,
-            12.0,
-            false,
-            false,
+            &crate::TraceOptions::default(),
             None,
             0.0,
             &mut driver,

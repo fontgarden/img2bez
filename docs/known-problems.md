@@ -65,12 +65,6 @@ outline, in rough priority order. Each item is measured, not speculative.
   shapes. The corner non-maximum suppression and the bracket-zone merge
   are the known direction-dependent steps.
 
-## Placement
-
-* **`SourceBox::Canvas` and `SourceBox::Custom` ignore the box position.**
-  `trace_place` puts the bottom of the ink on the bottom of the target
-  band for every source box. Only the box height is used.
-
 ## Learned components (opt-in)
 
 * **Head features are not resolution-invariant.** The site head's

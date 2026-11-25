@@ -70,9 +70,7 @@ pub(super) fn merge_pass(
             let n = contour.segs.len();
             let p = (i + n - 1) % n;
             contour.segs[p] = merged;
-            contour.segs.remove(i);
-            contour.is_line.remove(i);
-            contour.joint_kind.remove(i);
+            contour.remove_segment(i);
         },
     )
 }

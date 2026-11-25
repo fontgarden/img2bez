@@ -47,6 +47,8 @@ into, off-curve points omit `type`, and the first point of each contour carries
 the closing segment's type — i.e. the UFO `.glif` point order, so it maps
 losslessly to UFO/GLIF.
 
+All exports use the same placement. `tracePlaceToJson` returns the glyph and placement report. `traceWithJudge` also returns the quality score.
+
 ## Config
 
 All fields optional; defaults mirror the img2bez CLI's `wild` profile.
@@ -64,6 +66,9 @@ All fields optional; defaults mirror the img2bez CLI's `wild` profile.
 | `targetHeight` | `1088`   | Em the tracer normalizes to (ascender − descender) |
 | `yOffset`      | `-256`   | Descender (baseline placement)                     |
 | `width`        | auto     | Advance width (auto from bounds + sidebearings)    |
+| `fitSource`    | `"canvas"` | Use the whole canvas or fit the detected ink with `"ink"` |
+| `fitYMin`, `fitYMax` | metrics frame | Target vertical band in font units. Supply both for ink fitting. |
+| `lsb`, `rsb` | `64` | Left and right sidebearings in font units |
 | `invert`       | `false`  | Swap foreground/background                          |
 | `threshold`    | Otsu     | Fixed brightness threshold 0–255                   |
 

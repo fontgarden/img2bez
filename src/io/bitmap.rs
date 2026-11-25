@@ -12,12 +12,25 @@ use crate::model::error::TraceError;
 
 /// Load an image as raw (un-thresholded) grayscale.
 pub fn load_luma(path: &Path) -> Result<GrayImage, TraceError> {
-    Ok(ImageReader::open(path)?.decode()?.into_luma8())
+    Ok(glyph_luma(ImageReader::open(path)?.decode()?))
 }
 
 /// Decode an image from memory as raw (un-thresholded) grayscale.
 pub fn load_luma_bytes(bytes: &[u8]) -> Result<GrayImage, TraceError> {
-    Ok(image::load_from_memory(bytes)?.into_luma8())
+    Ok(glyph_luma(image::load_from_memory(bytes)?))
+}
+
+// Transparent pixels represent paper. Preserve antialiasing at partial opacity.
+fn glyph_luma(image: image::DynamicImage) -> GrayImage {
+    if !image.color().has_alpha() {
+        return image.into_luma8();
+    }
+    let pixels = image.into_luma_alpha8();
+    GrayImage::from_fn(pixels.width(), pixels.height(), |x, y| {
+        let [gray, alpha] = pixels.get_pixel(x, y).0;
+        let ink = (u16::from(255 - gray) * u16::from(alpha) + 127) / 255;
+        image::Luma([255 - ink as u8])
+    })
 }
 
 /// Resolve the binarization threshold level for an image.
@@ -93,7 +106,9 @@ pub(crate) fn otsu_level(img: &GrayImage) -> u8 {
         return 0;
     };
     let mode = |levels: std::ops::Range<usize>| {
-        levels.max_by_key(|&l| (histogram[l], std::cmp::Reverse(l))).unwrap()
+        levels
+            .max_by_key(|&l| (histogram[l], std::cmp::Reverse(l)))
+            .unwrap()
     };
     let ink = mode(0..split + 1);
     let paper = mode(split + 1..256);
@@ -105,6 +120,17 @@ pub(crate) fn otsu_level(img: &GrayImage) -> u8 {
 mod tests {
     use super::*;
     use image::Luma;
+
+    #[test]
+    fn transparent_black_composites_onto_white_paper() {
+        let source = image::GrayAlphaImage::from_fn(3, 1, |x, _| {
+            image::LumaA([0, [0, 128, 255][x as usize]])
+        });
+        assert_eq!(
+            glyph_luma(image::DynamicImage::ImageLumaA8(source)).as_raw(),
+            &[255, 127, 0]
+        );
+    }
 
     #[test]
     fn bilevel_image_thresholds_at_the_midpoint() {

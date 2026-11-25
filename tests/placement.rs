@@ -284,3 +284,32 @@ fn ink_bounds_strips_padding() {
     let blank = GrayImage::from_pixel(10, 10, Luma([255]));
     assert!(img2bez::placement::ink_bounds(&blank, 128, false).is_none());
 }
+
+#[test]
+fn canvas_and_custom_boxes_preserve_vertical_padding() {
+    let outline = rect_outline(20.0, 50.0, 80.0, 150.0);
+    let mut options = PlacementOptions::ink_fit(
+        TargetBand::Custom {
+            y_min: -20.0,
+            y_max: 180.0,
+        },
+        Sidebearings::Explicit { lsb: 0.0, rsb: 0.0 },
+    );
+    for (source, expected_y) in [
+        (img2bez::SourceBox::Canvas, 30.0),
+        (
+            img2bez::SourceBox::Custom(Rect::new(0.0, 20.0, 80.0, 90.0)),
+            10.0,
+        ),
+    ] {
+        options.source = source;
+        let (_, report) = img2bez::placement::position(
+            &outline,
+            &options,
+            (100, 100),
+            Rect::ZERO,
+            2.0,
+        );
+        assert_eq!(report.final_bounds.y0, expected_y);
+    }
+}

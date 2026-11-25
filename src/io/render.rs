@@ -303,11 +303,8 @@ pub fn render_comparison(
 
     // The thresholded binary is only used by the debug pixel diff below;
     // the panels show the grayscale as-is.
-    let img = image::open(source_image)
-        .map_err(|e| {
-            std::io::Error::new(std::io::ErrorKind::NotFound, e.to_string())
-        })?
-        .into_luma8();
+    let img = crate::io::bitmap::load_luma(source_image)
+        .map_err(std::io::Error::other)?;
     let threshold = crate::io::bitmap::otsu_level(&img);
     let binary = imageproc::contrast::threshold(
         &img,

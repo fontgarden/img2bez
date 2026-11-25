@@ -74,10 +74,11 @@ fn solve5(mut a: [[f64; 5]; 5], mut b: [f64; 5]) -> Option<[f64; 5]> {
         }
         a.swap(c, p);
         b.swap(c, p);
+        let pivot = a[c];
         for r in c + 1..5 {
             let f = a[r][c] / a[c][c];
-            for k in c..5 {
-                a[r][k] -= f * a[c][k];
+            for (value, &pivot_value) in a[r][c..].iter_mut().zip(&pivot[c..]) {
+                *value -= f * pivot_value;
             }
             b[r] -= f * b[c];
         }

@@ -202,15 +202,25 @@ fn is_hv(ax: f64, ay: f64, bx: f64, by: f64) -> bool {
 }
 
 /// Judge a trace against its source image: structure plus reproduction IoU.
-/// `threshold` is the trace's resolved ink cut; darker pixels are glyph.
+/// `threshold` is the trace's resolved ink cut; pixels at or below it are ink.
 #[cfg(feature = "render")]
 pub fn judge(
     outline: &Outline,
     source: &image::GrayImage,
     threshold: u8,
 ) -> Judgement {
+    judge_with_polarity(outline, source, threshold, false)
+}
+
+#[cfg(feature = "render")]
+fn judge_with_polarity(
+    outline: &Outline,
+    source: &image::GrayImage,
+    threshold: u8,
+    invert: bool,
+) -> Judgement {
     let mut j = structure(outline);
-    if let Some(iou) = reproduction_iou(outline, source, threshold) {
+    if let Some(iou) = mask_iou(outline, source, threshold, invert) {
         j.repro_iou = Some(iou);
         j.wild = W_REPRO * iou + W_STRUCT * j.structure;
     }
@@ -231,7 +241,7 @@ pub fn judge_source(
 ) -> Result<Judgement, crate::TraceError> {
     let gray = crate::io::bitmap::load_luma_bytes(image_bytes)?;
     let threshold = crate::io::bitmap::resolve_threshold(&gray, opts);
-    Ok(judge(outline, &gray, threshold))
+    Ok(judge_with_polarity(outline, &gray, threshold, opts.invert))
 }
 
 /// Bbox-normalized IoU between the rasterized trace and the thresholded
@@ -242,8 +252,18 @@ pub fn reproduction_iou(
     source: &image::GrayImage,
     threshold: u8,
 ) -> Option<f64> {
+    mask_iou(outline, source, threshold, false)
+}
+
+#[cfg(feature = "render")]
+fn mask_iou(
+    outline: &Outline,
+    source: &image::GrayImage,
+    threshold: u8,
+    invert: bool,
+) -> Option<f64> {
     let tmask = trace_mask(outline)?;
-    let smask = source_mask(source, threshold)?;
+    let smask = source_mask(source, threshold, invert)?;
     // Nearest-sample the trace mask onto the source frame and take IoU.
     let (sw, sh) = (smask.width, smask.height);
     let mut inter = 0u64;
@@ -402,28 +422,16 @@ fn flatten_contour(
     poly
 }
 
-/// Glyph mask from the source raster: pixels darker than the threshold,
-/// cropped to their bounding box. `None` if the image has no ink.
+/// Crop the ink side of the tracer's iso-level (threshold + 0.5).
 #[cfg(feature = "render")]
-fn source_mask(img: &image::GrayImage, threshold: u8) -> Option<Mask> {
+fn source_mask(
+    img: &image::GrayImage,
+    threshold: u8,
+    invert: bool,
+) -> Option<Mask> {
     let (w, h) = img.dimensions();
-    // Recover a usable cut from the histogram extremes when the resolved
-    // threshold is degenerate (hard bilevel images can report 0).
-    let t = if threshold == 0 || threshold == 255 {
-        let (mut lo, mut hi) = (255u8, 0u8);
-        for p in img.pixels() {
-            lo = lo.min(p.0[0]);
-            hi = hi.max(p.0[0]);
-        }
-        if hi > lo {
-            ((lo as u16 + hi as u16) / 2) as u8
-        } else {
-            128
-        }
-    } else {
-        threshold
-    };
-    let ink = |x: u32, y: u32| img.get_pixel(x, y).0[0] < t;
+    let ink =
+        |x: u32, y: u32| (img.get_pixel(x, y).0[0] <= threshold) != invert;
     let (mut x0, mut y0, mut x1, mut y1) = (w, h, 0u32, 0u32);
     let mut found = false;
     for y in 0..h {
@@ -486,6 +494,32 @@ mod tests {
         assert_eq!(j.micro_segs, 4);
         assert!(j.micro_clean.abs() < 1e-12);
         assert!(j.structure < 0.65);
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn judge_source_uses_the_tracers_ink_cut_for_both_polarities() {
+        let outline = square(600.0);
+        for (ink, paper, cut, invert) in [
+            (0, 1, 0, false),
+            (80, 81, 80, false),
+            (81, 80, 80, true),
+            (255, 254, 254, true),
+        ] {
+            let gray = image::GrayImage::from_fn(20, 20, |x, y| {
+                let inside = (5..15).contains(&x) && (5..15).contains(&y);
+                image::Luma([if inside { ink } else { paper }])
+            });
+            let mut bytes = std::io::Cursor::new(Vec::new());
+            gray.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+            let opts = crate::TraceOptions {
+                threshold: crate::ThresholdMethod::Fixed(cut),
+                invert,
+                ..Default::default()
+            };
+            let score = judge_source(&outline, bytes.get_ref(), &opts).unwrap();
+            assert_eq!(score.repro_iou, Some(1.0));
+        }
     }
 
     #[cfg(feature = "render")]

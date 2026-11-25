@@ -11,9 +11,10 @@
 //!
 //! Tracing is deterministic: the same image bytes and options always
 //! produce the same outline, down to byte-identical GLIF output. The
-//! library does not read the environment to choose an outline, with one
-//! exception for development: `IMG2BEZ_DEBUG_NO_CLEANUP` skips the cleanup
-//! stage. The outline for a given image can change between 0.x releases.
+//! development switches `IMG2BEZ_DEBUG_NO_CLEANUP` and
+//! `IMG2BEZ_DEBUG_NO_GUARD` can change the outline. The legacy learned-head
+//! setters supply process defaults for unspecified per-call head options.
+//! The outline for a given image can change between 0.x releases.
 //!
 //! # Example
 //!
@@ -52,7 +53,8 @@
 //! `IMG2BEZ_DEBUG_NO_GUARD=1` (accept every pass result without the
 //! source-deviation check of the pass driver).
 //!
-//! Two logging variables cause **file writes** when set:
+//! `IMG2BEZ_LOG_CANDIDATES=<path>` writes candidate records from the experimental
+//! structure stage.
 //! `IMG2BEZ_LOG_DECISIONS=<path>` appends a JSONL record of each internal
 //! pipeline decision (with `IMG2BEZ_LOG_TAG` labeling the rows) — training
 //! data collection, off unless the variable is present in the process
@@ -251,7 +253,8 @@ pub fn trace_sdf(
         let y1 = (y0 + 1).min(h - 1);
         let tx = (fx - x0 as f64).clamp(0.0, 1.0);
         let ty = (fy - y0 as f64).clamp(0.0, 1.0);
-        let at = |xx: i32, yy: i32| field[(yy * w + xx) as usize] as f64;
+        let at =
+            |xx: i32, yy: i32| field[yy as usize * width + xx as usize] as f64;
         let a = at(x0, y0) * (1.0 - tx) + at(x1, y0) * tx;
         let b = at(x0, y1) * (1.0 - tx) + at(x1, y1) * tx;
         a * (1.0 - ty) + b * ty

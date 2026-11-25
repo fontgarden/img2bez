@@ -191,10 +191,7 @@ pub(crate) fn fit_contours(
         let mut p = fit::trace_contour_driven(
             c,
             accuracy,
-            config.smoothing,
-            config.corner_threshold_deg,
-            config.corner_smear,
-            config.soft_source,
+            config,
             raster,
             edge_softness,
             &mut driver,

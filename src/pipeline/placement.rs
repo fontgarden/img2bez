@@ -252,8 +252,12 @@ pub fn position(
     let g = opts.grid.max(0) as f64;
     let round = |v: f64| if g > 0.0 { (v / g).round() * g } else { v };
 
-    // Vertical: ink bottom → band y_min (scale already sized ink to band).
-    let dy = round(y_min_t - min_y);
+    let source_bottom = match opts.source {
+        SourceBox::Canvas => 0.0,
+        SourceBox::InkBounds => min_y,
+        SourceBox::Custom(rect) => (f64::from(image_size.1) - rect.y1) * scale,
+    };
+    let dy = round(y_min_t - source_bottom);
 
     let ink_w = max_x - min_x;
     let (dx, advance) = match opts.sidebearings {

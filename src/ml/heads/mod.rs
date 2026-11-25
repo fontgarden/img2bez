@@ -4,7 +4,7 @@
 //! Learned decision heads: tiny gradient-boosted tree ensembles replacing
 //! hand-tuned thresholds at pipeline gates, trained offline (img2bez-data)
 //! and exported as const arrays — deterministic, dependency-free tree-walks.
-//! Each head is opt-in via env var while under evaluation; default behavior
+//! Each head is opt-in through trace options while under evaluation; behavior
 //! is byte-identical with heads off.
 
 mod corner_v1 {
@@ -14,35 +14,41 @@ mod site_v1 {
     include!("site_v1.rs");
 }
 
-/// Corner keep/drop head. [`set_corner_head`] enables it inside
-/// `detect_corners`, refining only candidates past the minimal central turn
-/// — the training distribution; it must not judge candidates below it.
-pub(crate) fn corner_head_enabled() -> bool {
-    match FORCE.load(std::sync::atomic::Ordering::Relaxed) {
-        1 => false,
-        2 => true,
-        _ => false,
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static CORNER_DEFAULT: AtomicBool = AtomicBool::new(false);
+static SITE_DEFAULT: AtomicBool = AtomicBool::new(false);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Head {
+    Heuristic,
+    Corner,
+    Site,
+}
+
+impl Head {
+    pub(crate) fn for_trace(config: &crate::TraceOptions) -> Self {
+        if config
+            .site_head
+            .unwrap_or_else(|| SITE_DEFAULT.load(Ordering::Relaxed))
+        {
+            Self::Site
+        } else if config
+            .corner_head
+            .unwrap_or_else(|| CORNER_DEFAULT.load(Ordering::Relaxed))
+        {
+            Self::Corner
+        } else {
+            Self::Heuristic
+        }
     }
 }
 
-/// 0 = not set (off), 1 = off, 2 = on.
-static FORCE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-
-/// Programmatic override for hosts without an environment (wasm demos).
-/// **Process-global**: applies to every trace on every thread until changed;
-/// concurrent callers cannot use different values (per-call option planned
-/// for 0.2). `None` restores the default (off). Experimental A/B API; may
-/// change or vanish.
+/// Set the process default for traces whose `TraceOptions::corner_head`
+/// is unspecified. `None` restores the initial default (off).
 #[doc(hidden)]
 pub fn set_corner_head(enabled: Option<bool>) {
-    FORCE.store(
-        match enabled {
-            None => 0,
-            Some(false) => 1,
-            Some(true) => 2,
-        },
-        std::sync::atomic::Ordering::Relaxed,
-    );
+    CORNER_DEFAULT.store(enabled.unwrap_or(false), Ordering::Relaxed);
 }
 
 /// Raw ensemble score for a corner candidate; `>= 0.0` means corner.
@@ -68,35 +74,11 @@ pub(crate) fn corner_score(features: &[f64; 7]) -> f64 {
     score
 }
 
-/// Site head (5-class zone classifier: corner/corner2/bracket/point/smooth).
-/// When enabled by [`set_site_head`], replaces the per-candidate corner gate with a
-/// per-zone decision in `detect_corners`.
-pub(crate) fn site_head_enabled() -> bool {
-    match SITE_FORCE.load(std::sync::atomic::Ordering::Relaxed) {
-        1 => false,
-        2 => true,
-        _ => false,
-    }
-}
-
-static SITE_FORCE: std::sync::atomic::AtomicU8 =
-    std::sync::atomic::AtomicU8::new(0);
-
-/// Programmatic override for hosts without an environment (wasm demos).
-/// **Process-global**: applies to every trace on every thread until changed;
-/// concurrent callers cannot use different values (per-call option planned
-/// for 0.2). `None` restores the default (off). Experimental, like
-/// [`set_corner_head`](crate::set_corner_head).
+/// Set the process default for traces whose `TraceOptions::site_head`
+/// is unspecified. `None` restores the initial default (off).
 #[doc(hidden)]
 pub fn set_site_head(enabled: Option<bool>) {
-    SITE_FORCE.store(
-        match enabled {
-            None => 0,
-            Some(false) => 1,
-            Some(true) => 2,
-        },
-        std::sync::atomic::Ordering::Relaxed,
-    );
+    SITE_DEFAULT.store(enabled.unwrap_or(false), Ordering::Relaxed);
 }
 
 /// Raw per-class scores for a curvature zone; take the argmax. Class
@@ -135,40 +117,25 @@ pub(crate) fn site_scores(features: &[f64; 9]) -> [f64; 5] {
 
 #[cfg(test)]
 mod tests {
+    #[derive(serde::Deserialize)]
+    struct Fixture<F, S> {
+        features: Vec<F>,
+        scores: Vec<S>,
+    }
+
     /// Site-head golden parity: 5-class raw scores match sklearn's
     /// decision_function on the exported fixture.
     #[test]
     fn site_head_matches_sklearn() {
         let raw = include_str!("../../../tests/data/site_v1_parity.json");
-        let strip = |s: &str| -> Vec<f64> {
-            s.split(|c: char| {
-                !(c.is_ascii_digit()
-                    || c == '.'
-                    || c == '-'
-                    || c == 'e'
-                    || c == 'E'
-                    || c == '+')
-            })
-            .filter(|t| !t.is_empty() && *t != "-" && *t != "+")
-            .filter_map(|t| t.parse().ok())
-            .collect()
-        };
-        let feat_part = raw
-            .split("\"features\":")
-            .nth(1)
-            .unwrap()
-            .split("\"scores\":")
-            .next()
-            .unwrap();
-        let score_part = raw.split("\"scores\":").nth(1).unwrap();
-        let fv = strip(feat_part);
-        let sv = strip(score_part);
-        assert_eq!(fv.len() / 9, sv.len() / 5, "fixture shape");
-        for k in 0..(sv.len() / 5) {
-            let mut f = [0.0; 9];
-            f.copy_from_slice(&fv[k * 9..k * 9 + 9]);
-            let got = super::site_scores(&f);
-            let want = &sv[k * 5..k * 5 + 5];
+        let fixture: Fixture<[f64; 9], [f64; 5]> =
+            serde_json::from_str(raw).unwrap();
+        assert!(!fixture.features.is_empty());
+        assert_eq!(fixture.features.len(), fixture.scores.len());
+        for (k, (features, want)) in
+            fixture.features.iter().zip(&fixture.scores).enumerate()
+        {
+            let got = super::site_scores(features);
             for j in 0..5 {
                 assert!(
                     (got[j] - want[j]).abs() < 1e-6,
@@ -191,34 +158,14 @@ mod tests {
     #[test]
     fn corner_head_matches_sklearn() {
         let raw = include_str!("../../../tests/data/corner_v1_parity.json");
-        let strip = |s: &str| -> Vec<f64> {
-            s.split(|c: char| {
-                !(c.is_ascii_digit()
-                    || c == '.'
-                    || c == '-'
-                    || c == 'e'
-                    || c == 'E'
-                    || c == '+')
-            })
-            .filter(|t| !t.is_empty() && *t != "-" && *t != "+")
-            .filter_map(|t| t.parse().ok())
-            .collect()
-        };
-        let feat_part = raw
-            .split("\"features\":")
-            .nth(1)
-            .unwrap()
-            .split("\"scores\":")
-            .next()
-            .unwrap();
-        let score_part = raw.split("\"scores\":").nth(1).unwrap();
-        let fv = strip(feat_part);
-        let scores = strip(score_part);
-        assert_eq!(fv.len(), scores.len() * 7, "fixture shape");
-        for (k, expect) in scores.iter().enumerate() {
-            let mut f = [0.0; 7];
-            f.copy_from_slice(&fv[k * 7..k * 7 + 7]);
-            let got = super::corner_score(&f);
+        let fixture: Fixture<[f64; 7], f64> =
+            serde_json::from_str(raw).unwrap();
+        assert!(!fixture.features.is_empty());
+        assert_eq!(fixture.features.len(), fixture.scores.len());
+        for (k, (features, expect)) in
+            fixture.features.iter().zip(&fixture.scores).enumerate()
+        {
+            let got = super::corner_score(features);
             assert!(
                 (got - expect).abs() < 1e-6,
                 "row {k}: got {got}, expected {expect}"

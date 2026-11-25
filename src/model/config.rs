@@ -300,6 +300,12 @@ pub struct TraceOptions {
     /// only hard corners survive (fewer points on soft/degraded sources); lower
     /// it to keep gentler corners on clean high-contrast designs.
     pub corner_threshold_deg: f64,
+    /// Enable the experimental learned corner gate for this trace.
+    /// `None` uses the process default (initially off).
+    pub corner_head: Option<bool>,
+    /// Enable the experimental learned site classifier for this trace.
+    /// Takes precedence over the corner gate. `None` uses the process default.
+    pub site_head: Option<bool>,
     /// Output-shape constraint applied to the finished outline (default: none).
     pub mode: TraceMode,
 
@@ -388,6 +394,8 @@ impl Default for TraceOptions {
             faithful: false,
             cleanup_max_deviation: None,
             corner_threshold_deg: 12.0,
+            corner_head: None,
+            site_head: None,
             mode: TraceMode::Default,
 
             refine_raster: true,

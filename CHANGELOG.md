@@ -28,6 +28,11 @@ The first release on crates.io.
 
 ### Behavior to know
 
+- Transparent glyph images are composited onto white paper for tracing and evaluation.
+- Canvas and custom-box placement preserve the vertical offset of the ink within the selected frame.
+- Smooth-G2 tracing retains its periodic spline through cleanup. Grid rounding and chamfers would change its curvature and are skipped in this mode.
+- `new-font` checks every output path before writing. `masters` rejects explicit designspace source layers until it can write to them.
+
 - A write to an existing UFO changes only the `.glif` file of the glyph and, for a new glyph, `glyphs/contents.plist`.
 - When a write replaces a glyph, the anchors, guidelines, lib, and note of the glyph stay. The contours, components, and advance change.
 - The learned decision heads are off by default. The `img2bez` command enables them with `IMG2BEZ_CORNER_HEAD=1` and `IMG2BEZ_SITE_HEAD=1`. The library does not read these variables.

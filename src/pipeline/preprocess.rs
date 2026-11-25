@@ -344,15 +344,19 @@ pub(crate) fn finish_trace(
     if config.fix_direction {
         steps.push("direction");
     }
-    if config.grid > 0 {
-        steps.push("grid snap");
+    if !config.faithful && config.mode != crate::TraceMode::SmoothG2 {
+        if config.grid > 0 {
+            steps.push("grid snap");
+        }
+        steps.push("H/V snap");
+        if config.chamfer_size > 0.0 {
+            steps.push("chamfer");
+        }
     }
-    steps.push("H/V snap");
-    if config.chamfer_size > 0.0 {
-        steps.push("chamfer");
+    if config.verbose && !steps.is_empty() {
+        eprintln!("  Clean       {}", steps.join(" \u{00b7} "));
     }
     if config.verbose {
-        eprintln!("  Clean       {}", steps.join(" \u{00b7} "));
         let (on, off) = count_points(&paths);
         let elapsed = t_start.map(|s| s.elapsed().as_millis()).unwrap_or(0);
         eprintln!(
@@ -364,11 +368,6 @@ pub(crate) fn finish_trace(
         );
     }
 
-    // SmoothG2 is realized at fit time (dense contour splining);
-    // re-applying the knot-based post-pass would undo its fidelity.
-    if config.mode == crate::model::config::TraceMode::SmoothG2 {
-        return Ok(Outline::from_bezpaths(&paths));
-    }
     Ok(trace_mode::apply(
         Outline::from_bezpaths(&paths),
         config.mode,
@@ -462,7 +461,11 @@ mod tests {
 
     fn bilevel(img: &GrayImage) -> GrayImage {
         GrayImage::from_fn(img.width(), img.height(), |x, y| {
-            Luma([if img.get_pixel(x, y).0[0] < 128 { 0 } else { 255 }])
+            Luma([if img.get_pixel(x, y).0[0] < 128 {
+                0
+            } else {
+                255
+            }])
         })
     }
 
@@ -484,10 +487,7 @@ mod tests {
         let ring = anti_aliased_ring(120);
         for k in [2, 3, 4] {
             assert_eq!(nn_block_size(&nn_upscale(&ring, k)), Some(k));
-            assert_eq!(
-                nn_block_size(&nn_upscale(&bilevel(&ring), k)),
-                Some(k)
-            );
+            assert_eq!(nn_block_size(&nn_upscale(&bilevel(&ring), k)), Some(k));
         }
         // An upscaled straight-sided glyph has straight edges only; it
         // carries no pixel-scale structure to recover.

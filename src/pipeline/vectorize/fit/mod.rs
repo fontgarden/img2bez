@@ -243,6 +243,16 @@ pub(super) struct FittedContour {
     pub(super) node: Vec<Node>,
 }
 
+impl FittedContour {
+    /// Remove a segment and the joint at its start. The driver reconciles
+    /// node identities against the accepted geometry at the end of the pass.
+    pub(super) fn remove_segment(&mut self, index: usize) {
+        self.segs.remove(index);
+        self.is_line.remove(index);
+        self.joint_kind.remove(index);
+    }
+}
+
 /// [`trace_contour_driven`] with a driver that has no source boundary.
 #[cfg(test)]
 pub fn trace_contour(
@@ -257,10 +267,13 @@ pub fn trace_contour(
     trace_contour_driven(
         contour,
         accuracy,
-        smoothing,
-        corner_deg,
-        corner_smear,
-        soft_source,
+        &crate::TraceOptions {
+            smoothing,
+            corner_threshold_deg: corner_deg,
+            corner_smear,
+            soft_source,
+            ..Default::default()
+        },
         raster,
         raster
             .map_or(0.0, |rt| rt.edge_softness(std::slice::from_ref(contour))),
@@ -274,27 +287,15 @@ pub fn trace_contour(
 /// see `reconstruct`); 0 for a boundary that is exact.
 /// Every pass after section fitting runs through `driver` (see
 /// `super::driver`).
-#[allow(clippy::too_many_arguments)] // the trace options plus the driver
 pub(super) fn trace_contour_driven(
     contour: &SubpixelContour,
     accuracy: f64,
-    smoothing: f64,
-    corner_deg: f64,
-    corner_smear: bool,
-    soft_source: bool,
+    config: &crate::TraceOptions,
     raster: Option<&super::refine::RasterTarget>,
     edge_softness: f64,
     driver: &mut PassDriver,
 ) -> BezPath {
-    let plan = match plan_contour(
-        contour,
-        smoothing,
-        corner_deg,
-        corner_smear,
-        soft_source,
-        raster,
-        edge_softness,
-    ) {
+    let plan = match plan_contour(contour, config, raster, edge_softness) {
         PlanOutcome::TooSmall => {
             let path = polyline_path(&contour.points);
             driver.enter_path("polyline", &path);

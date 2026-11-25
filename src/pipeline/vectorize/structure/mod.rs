@@ -157,28 +157,12 @@ pub(crate) fn run(
     let mut rings: Vec<Option<Vec<(f64, f64)>>> = Vec::new();
     for (ci, c) in contours.iter().enumerate() {
         let cs = &sc.contours[ci];
-        let det = detect_structure(
-            c,
-            config.smoothing,
-            config.corner_threshold_deg,
-            config.corner_smear,
-            config.soft_source,
-            raster,
-            edge_softness,
-        );
+        let det = detect_structure(c, config, raster, edge_softness);
         let Some(det) = det else {
             rings.push(None);
             continue;
         };
-        let plan = plan_contour(
-            c,
-            config.smoothing,
-            config.corner_threshold_deg,
-            config.corner_smear,
-            config.soft_source,
-            raster,
-            edge_softness,
-        );
+        let plan = plan_contour(c, config, raster, edge_softness);
         // The corners of the plan where the section fit puts them.
         let corners: Vec<candidates::PlanCorner> = match &plan {
             PlanOutcome::Plan(plan) => plan

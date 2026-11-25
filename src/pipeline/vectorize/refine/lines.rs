@@ -228,9 +228,7 @@ pub(super) fn smooth_inflection_lines(
             contour.segs[li] = cap_reach(c2, INFLECTION_REACH_MAX);
             contour.is_line[li] = false;
             contour.joint_kind[li] = extremum.unwrap_or(SplitKind::Inflection);
-            contour.segs.remove(ni);
-            contour.is_line.remove(ni);
-            contour.joint_kind.remove(ni);
+            contour.remove_segment(ni);
             changed = true;
             break;
         }
@@ -322,9 +320,7 @@ pub(super) fn collapse_corner_micro_lines(
             contour.segs[p] = new_p;
             contour.segs[nx] = new_nx;
             contour.joint_kind[nx] = SplitKind::Corner;
-            contour.segs.remove(i);
-            contour.is_line.remove(i);
-            contour.joint_kind.remove(i);
+            contour.remove_segment(i);
             collapsed = true;
             break;
         }

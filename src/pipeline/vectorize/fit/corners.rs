@@ -294,12 +294,13 @@ pub(super) fn count_turn_spikes(
 pub(super) fn detect_corners(
     turns: &[f64],
     smoothed: &[(f64, f64)],
-    n: usize,
+    head: crate::ml::heads::Head,
     corner_deg: f64,
     sigma: f64,
     corner_smear: bool,
     suppression: usize,
 ) -> Vec<usize> {
+    let n = turns.len();
     let central_min = corner_deg.to_radians();
     let total_min = CORNER_MIN_TOTAL_TURN_DEG.to_radians();
     // Sigma-scaled spans make the concentration test scale-invariant: a
@@ -332,7 +333,7 @@ pub(super) fn detect_corners(
     // Corner splits, point defers to the procedural gate, bracket flows
     // through the bracket pass. One row per zone, apex = largest central
     // turn, mirroring the trainer.
-    if crate::ml::heads::site_head_enabled() {
+    if head == crate::ml::heads::Head::Site {
         let mut cands: Vec<(usize, f64, f64)> = Vec::new();
         for i in 0..n {
             let c = central(i);
@@ -489,7 +490,7 @@ pub(super) fn detect_corners(
                 >= CORNER_SHALLOW_MIN_TOTAL_TURN_DEG.to_radians()
                 && flank(i, true).abs() <= quiet
                 && flank(i, false).abs() <= quiet;
-            let pass = if crate::ml::heads::corner_head_enabled() {
+            let pass = if head == crate::ml::heads::Head::Corner {
                 // The head only saw candidates above the minimal central
                 // turn in training, so the procedural floor stays.
                 c.abs() >= central_min
@@ -622,10 +623,7 @@ mod tests {
         assert_eq!(contours.len(), 1);
         let PlanOutcome::Plan(plan) = plan_contour(
             &contours[0],
-            1.0,
-            12.0,
-            false,
-            false,
+            &crate::TraceOptions::default(),
             Some(&raster),
             raster.edge_softness(&contours),
         ) else {

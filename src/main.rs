@@ -10,6 +10,9 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use img2bez::{FontMetrics, TraceOptions};
 use std::path::PathBuf;
 
+#[path = "cli/trace_log.rs"]
+mod trace_log;
+
 /// Tuning preset selected by the kind of raster source being traced.
 ///
 /// `wild` (the default) loosens the fit for fewer, cleaner points on
@@ -517,6 +520,9 @@ struct MastersReport {
 /// single-glyph command and `masters`. Callers set `em_height` and `verbose`.
 fn opts_from_cli(cli: &Cli) -> TraceOptions {
     let mut opts = TraceOptions::default();
+    let enabled = |name: &str| std::env::var(name).is_ok_and(|v| v != "0");
+    opts.corner_head = Some(enabled("IMG2BEZ_CORNER_HEAD"));
+    opts.site_head = Some(enabled("IMG2BEZ_SITE_HEAD"));
     opts.profile = cli.profile.into();
     opts.fit_accuracy = cli.accuracy.unwrap_or(cli.profile.fit_accuracy());
     opts.grid = cli.grid;
@@ -567,185 +573,18 @@ fn profile_name(p: img2bez::Profile) -> &'static str {
     }
 }
 
-/// Lowercase name of a [`img2bez::TraceMode`] for the trace log.
-fn mode_name(m: img2bez::TraceMode) -> &'static str {
-    match m {
-        img2bez::TraceMode::Default => "default",
-        img2bez::TraceMode::Smooth => "smooth",
-        img2bez::TraceMode::SmoothG2 => "smooth-g2",
-        img2bez::TraceMode::LineOnly => "line",
-        _ => "unknown",
-    }
-}
-
-/// The data-collection log path: `--log` if given, else the `IMG2BEZ_LOG`
-/// environment variable. `None` disables logging (the default).
-fn effective_log_path(cli: &Cli) -> Option<PathBuf> {
-    cli.log
-        .clone()
-        .or_else(|| std::env::var_os("IMG2BEZ_LOG").map(PathBuf::from))
-}
-
-/// Stable 64-bit FNV-1a hash of the image bytes (hex): identifies a source
-/// image across runs without pulling in a crypto dependency.
-fn fnv1a_hex(bytes: &[u8]) -> String {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in bytes {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    format!("{h:016x}")
-}
-
-/// The settings actually applied to a trace, for the data-collection log.
-#[derive(serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-struct TraceLogSettings<'a> {
-    /// Forced/declared profile (`--profile`).
-    profile: &'a str,
-    /// Class the image statistics detected (`ImageStats::classify`).
-    auto_profile: &'a str,
-    /// Profile whose pre-blur actually applied (forced, else auto-detected).
-    effective_profile: &'a str,
-    auto_pre_blur: bool,
-    accuracy: f64,
-    pre_blur: f64,
-    smoothing: f64,
-    corner_threshold: f64,
-    mode: &'a str,
-    style: &'a str,
-    grid: i32,
-    refine: bool,
-}
-
-/// Output-shape summary of a trace, for the data-collection log.
-#[derive(serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-struct TraceLogOutput {
-    contours: usize,
-    on_curve: usize,
-    off_curve: usize,
-    /// Reference-free judge's verdict (repro IoU + structural regularizers).
-    judge: img2bez::judge::Judgement,
-}
-
-/// One JSONL line in the data-collection log: an image's no-reference
-/// features, the settings used, and the resulting point counts.
-#[derive(serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-struct TraceLogRecord<'a> {
-    /// Record schema version (bump when fields change).
-    schema: u32,
-    /// Unix seconds.
-    ts: u64,
-    /// `trace` (single glyph) or `masters`.
-    command: &'a str,
-    glyph: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    unicode: Option<&'a str>,
-    image: &'a str,
-    image_hash: String,
-    image_bytes: usize,
-    features: &'a img2bez::ImageStats,
-    settings: TraceLogSettings<'a>,
-    output: TraceLogOutput,
-    /// Reserved for a future quality/acceptance label. Null for now.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    label: Option<&'a str>,
-}
-
-/// Append `record` as one JSON line to `path`, creating parent dirs and the
-/// file as needed.
-fn append_jsonl<T: serde::Serialize>(
-    path: &std::path::Path,
-    record: &T,
-) -> std::io::Result<()> {
-    use std::io::Write;
-    let line = serde_json::to_string(record).map_err(std::io::Error::other)?;
-    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-        std::fs::create_dir_all(dir)?;
-    }
-    let mut f = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)?;
-    writeln!(f, "{line}")
-}
-
-/// Append one trace to the data-collection log (best-effort: a logging
-/// failure warns to stderr but never fails the trace).
-#[allow(clippy::too_many_arguments)]
-fn log_trace(
-    log_path: &std::path::Path,
-    command: &str,
-    glyph: &str,
-    unicode: Option<&str>,
-    image_path: &str,
-    bytes: &[u8],
-    stats: &img2bez::ImageStats,
+/// Profile whose pre-blur applied to the trace.
+fn effective_profile(
     opts: &TraceOptions,
-    style_name: &str,
-    outline: &img2bez::Outline,
-) {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    // Effective profile: forced pre-blur profile wins, else the auto-detected
-    // class when auto-pre-blur is on, else the forced profile.
-    let detected = stats.classify();
-    let effective = if opts.profile.applies_pre_blur() {
-        opts.profile
-    } else if opts.auto_pre_blur && detected.applies_pre_blur() {
+    detected: img2bez::Profile,
+) -> img2bez::Profile {
+    if !opts.profile.applies_pre_blur()
+        && opts.auto_pre_blur
+        && detected.applies_pre_blur()
+    {
         detected
     } else {
         opts.profile
-    };
-    let (mut on_curve, mut off_curve) = (0usize, 0usize);
-    for c in &outline.contours {
-        for p in &c.points {
-            if p.kind == img2bez::PointKind::OffCurve {
-                off_curve += 1;
-            } else {
-                on_curve += 1;
-            }
-        }
-    }
-    let record = TraceLogRecord {
-        schema: 1,
-        ts: SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0),
-        command,
-        glyph,
-        unicode,
-        image: image_path,
-        image_hash: fnv1a_hex(bytes),
-        image_bytes: bytes.len(),
-        features: stats,
-        settings: TraceLogSettings {
-            profile: profile_name(opts.profile),
-            auto_profile: profile_name(detected),
-            effective_profile: profile_name(effective),
-            auto_pre_blur: opts.auto_pre_blur,
-            accuracy: opts.fit_accuracy,
-            pre_blur: opts.pre_blur,
-            smoothing: opts.smoothing,
-            corner_threshold: opts.corner_threshold_deg,
-            mode: mode_name(opts.mode),
-            style: style_name,
-            grid: opts.grid,
-            refine: opts.refine_raster,
-        },
-        output: TraceLogOutput {
-            contours: outline.contours.len(),
-            on_curve,
-            off_curve,
-            judge: img2bez::judge::judge_source(outline, bytes, opts)
-                .unwrap_or_else(|_| img2bez::judge::structure(outline)),
-        },
-        label: None,
-    };
-    if let Err(e) = append_jsonl(log_path, &record) {
-        eprintln!("  warning     trace log ({}): {e}", log_path.display());
     }
 }
 
@@ -842,14 +681,7 @@ fn run_masters(
         // Record the input's character and the profile actually used, so the
         // report shows how each master image was treated.
         let stats = img2bez::measure_image(&bytes)?;
-        let detected = stats.classify();
-        let effective_profile = if opts.profile.applies_pre_blur() {
-            opts.profile
-        } else if opts.auto_pre_blur && detected.applies_pre_blur() {
-            detected
-        } else {
-            opts.profile
-        };
+        let effective_profile = effective_profile(&opts, stats.classify());
         preps.push(MasterPrep {
             img,
             metrics: zones.metrics(),
@@ -881,13 +713,13 @@ fn run_masters(
     for (m, (prep, (pl, prep_rep))) in
         masters.iter().zip(preps.iter().zip(&placed_set))
     {
-        if let Some(log_path) = effective_log_path(cli) {
-            log_trace(
+        if let Some(log_path) = trace_log::effective_log_path(cli) {
+            trace_log::log_trace(
                 &log_path,
                 "masters",
                 &args.glyph,
                 args.unicode.as_deref(),
-                &prep.img.display().to_string(),
+                &prep.img,
                 &prep.bytes,
                 &prep.stats,
                 &opts,
@@ -1166,8 +998,7 @@ fn resolve_image(
 
 /// `stats` subcommand: print the image's no-reference statistics as JSON.
 fn run_stats(args: &StatsArgs) -> Result<(), Box<dyn std::error::Error>> {
-    let img = image::open(&args.image)?.into_luma8();
-    let stats = img2bez::measure(&img);
+    let stats = img2bez::measure_image(&std::fs::read(&args.image)?)?;
     println!("{}", serde_json::to_string_pretty(&stats)?);
     Ok(())
 }
@@ -1239,16 +1070,6 @@ fn main() -> std::process::ExitCode {
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
-
-    // The learned decision heads are opt-in. The library does not read the
-    // environment, so the command reads the two variables here.
-    let enabled = |name: &str| std::env::var(name).is_ok_and(|v| v != "0");
-    if enabled("IMG2BEZ_CORNER_HEAD") {
-        img2bez::set_corner_head(Some(true));
-    }
-    if enabled("IMG2BEZ_SITE_HEAD") {
-        img2bez::set_site_head(Some(true));
-    }
 
     // Subcommands take over the whole run.
     if let Some(command) = &cli.command {
@@ -1432,34 +1253,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         Err(e) => eprintln!("  warning     judge: {e}"),
     }
 
-    // Data-collection log, opt-in via --log or IMG2BEZ_LOG; reads and
-    // measures the source only when logging is on.
-    if let Some(log_path) = effective_log_path(&cli) {
-        match std::fs::read(&input)
-            .map(|b| (img2bez::measure_image(&b).ok(), b))
-        {
-            Ok((Some(stats), bytes)) => log_trace(
-                &log_path,
-                "trace",
-                &name,
-                cli.unicode.as_deref(),
-                &input.display().to_string(),
-                &bytes,
-                &stats,
-                &opts,
-                img2bez::Style::from(cli.style).name(),
-                &placed.outline,
-            ),
-            Ok((None, _)) => eprintln!(
-                "  warning     trace log: could not measure {}",
-                input.display()
-            ),
-            Err(e) => eprintln!(
-                "  warning     trace log: could not read {}: {e}",
-                input.display()
-            ),
-        }
-    }
+    trace_log::log_file(&cli, &name, &input, &opts, &placed.outline);
 
     match cli.format {
         OutputFormat::Ufo => {
@@ -1538,10 +1332,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             .parent()
             .unwrap_or_else(|| std::path::Path::new("."))
             .join(format!("{}_comparison.png", name));
-        let font_scale = cli.target_height / {
-            let img = image::open(&input)?.into_luma8();
-            img.height() as f64
-        };
+        let font_scale =
+            cli.target_height / f64::from(image::image_dimensions(&input)?.1);
         img2bez::render::render_comparison(
             &input,
             &placed.outline.to_bezpaths(),
