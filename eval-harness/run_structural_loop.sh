@@ -28,13 +28,7 @@ echo "Reference UFO: $REFERENCE_UFO"
 echo ""
 
 cd "$REPO_DIR"
-if ! GLYPHS_FILTER="$glyphs" REFERENCE_UFO="$REFERENCE_UFO" "$SCRIPT_DIR/run_experiment.sh" "$@"; then
-    if [ ! -d "$SCRIPT_DIR/work/output.ufo" ]; then
-        echo "ERROR: focused experiment failed before writing output.ufo"
-        exit 1
-    fi
-    echo "WARN: focused experiment returned nonzero after writing output.ufo; continuing with structural report"
-fi
+GLYPHS_FILTER="$glyphs" REFERENCE_UFO="$REFERENCE_UFO" "$SCRIPT_DIR/run_experiment.sh" "$@"
 
 python3 "$SCRIPT_DIR/structural_report.py" \
     --reference-ufo "$REFERENCE_UFO" \

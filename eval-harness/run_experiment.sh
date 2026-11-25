@@ -19,7 +19,7 @@
 #
 # Exit codes:
 #   0 = success (all glyphs evaluated)
-#   1 = build failed or no glyphs evaluated
+#   1 = setup failed or one or more glyphs could not be evaluated
 
 set -euo pipefail
 
@@ -45,7 +45,7 @@ REFERENCE_UFO="${REFERENCE_UFO:-$SCRIPT_DIR/reference.ufo}"
 # Glyph filter: space-separated list of glyph names to test.
 # Empty string = test all glyphs in the reference UFO.
 # Example: GLYPHS_FILTER="A B C O S" ./run_experiment.sh  (focused run)
-GLYPHS_FILTER="${GLYPHS_FILTER:-A B C D E F G H I J K L M N O P Q R S T U V W X Y Z a b c d e f g h i j k l m n o p q r s t u v w x y z}"
+GLYPHS_FILTER="${GLYPHS_FILTER-A B C D E F G H I J K L M N O P Q R S T U V W X Y Z a b c d e f g h i j k l m n o p q r s t u v w x y z}"
 
 # Render height (pixels). Higher = more detail but slower tracing.
 RENDER_HEIGHT="${RENDER_HEIGHT:-700}"
@@ -121,6 +121,10 @@ EOF
     )
 fi
 
+if [ "${#GLYPH_NAMES[@]}" -eq 0 ]; then
+    echo "ERROR: No matching reference glyphs"
+    exit 1
+fi
 echo "Glyphs to evaluate: ${#GLYPH_NAMES[@]} (${GLYPH_NAMES[*]})"
 echo ""
 
@@ -131,16 +135,7 @@ mkdir -p "$WORK_DIR"
 
 # Create a minimal output UFO (copy structure, strip glyphs — img2bez adds them)
 OUTPUT_UFO="$WORK_DIR/output.ufo"
-cp -r "$REFERENCE_UFO" "$OUTPUT_UFO"
-# Remove existing glyphs so we start fresh each run
-rm -f "$OUTPUT_UFO/glyphs"/*.glif
-# Clear the contents.plist
-python3 -c "
-import plistlib, os
-path = os.path.join('$OUTPUT_UFO', 'glyphs', 'contents.plist')
-with open(path, 'wb') as f:
-    plistlib.dump({}, f)
-"
+python3 "$SCRIPT_DIR/prepare_output_ufo.py" "$REFERENCE_UFO" "$OUTPUT_UFO"
 
 # ── Run per-glyph experiments ─────────────────────────────────────────────────
 
@@ -148,6 +143,7 @@ total_iou=0
 total_score=0
 count_ok=0
 count_fail=0
+glyph_ious=()
 
 for glyph_name in "${GLYPH_NAMES[@]}"; do
     # Resolve .glif path via contents.plist
@@ -188,17 +184,17 @@ EOF
     }
 
     # Parse render metrics
-    target_height=$(echo "$render_out" | grep "^target_height=" | cut -d= -f2)
-    y_offset=$(echo "$render_out" | grep "^y_offset=" | cut -d= -f2)
+    target_height=$(sed -n 's/^target_height=//p' <<< "$render_out")
+    y_offset=$(sed -n 's/^y_offset=//p' <<< "$render_out")
 
-    if [ -z "$target_height" ]; then
+    if [ -z "$target_height" ] || [ -z "$y_offset" ]; then
         echo "  FAIL $glyph_name (render produced no metrics)"
         count_fail=$((count_fail + 1))
         continue
     fi
 
     # Run img2bez: trace the rendered PNG and compare to original .glif
-    "$BINARY" \
+    if ! "$BINARY" \
         --input "$png_path" \
         --output "$OUTPUT_UFO" \
         --name "$glyph_name" \
@@ -206,7 +202,11 @@ EOF
         --y-offset "$y_offset" \
         --reference "$glif_path" \
         ${EXTRA_PARAMS[@]+"${EXTRA_PARAMS[@]}"} \
-        > "$log_path" 2>&1 || true
+        > "$log_path" 2>&1; then
+        echo "  FAIL $glyph_name (trace error — see $log_path)"
+        count_fail=$((count_fail + 1))
+        continue
+    fi
 
     # Parse raster IoU (e.g. "  Raster IoU  87.3%  (...)")
     iou=$(grep "Raster IoU" "$log_path" \
@@ -221,6 +221,7 @@ EOF
         total_iou=$(python3 -c "print($total_iou + $iou)")
         total_score=$(python3 -c "print($total_score + $score)")
         count_ok=$((count_ok + 1))
+        glyph_ious+=("$iou $glyph_name")
     else
         echo "  FAIL $glyph_name (no metrics — see $log_path)"
         count_fail=$((count_fail + 1))
@@ -245,26 +246,23 @@ else
     echo "glyphs_failed: ${count_fail}"
     exit 1
 fi
+if [ "$count_fail" -gt 0 ]; then
+    exit 1
+fi
 
 # ── Bezier structure visualizations (bottom 8 glyphs by IoU) ──────────────────
 
 VIZ_SCRIPT="$SCRIPT_DIR/viz_glyphs.rs"
 if command -v designbot &>/dev/null && [ -f "$VIZ_SCRIPT" ] && [ -f "$OUTPUT_UFO/glyphs/contents.plist" ]; then
     # Collect per-glyph IoU from log files; sort ascending; take bottom 8
-    weakest=$(
-        for glyph_name in "${GLYPH_NAMES[@]}"; do
-            file_key=$(python3 -c "print(f'uni{ord(\"$glyph_name\"):04X}' if len('$glyph_name') == 1 else '$glyph_name')")
-            log="$WORK_DIR/${file_key}.log"
-            iou=$(grep "Raster IoU" "$log" 2>/dev/null | grep -oE '[0-9]+\.[0-9]+' | head -1)
-            [ -n "$iou" ] && echo "$iou $glyph_name"
-        done | sort -n | head -8 | awk '{print $2}'
-    )
+    weakest=$(printf '%s\n' "${glyph_ious[@]}" | sort -n | awk 'NR <= 8 {print $2}')
     if [ -n "$weakest" ]; then
         echo ""
         echo "Rendering bezier viz for weakest glyphs: $(echo $weakest | tr '\n' ' ')"
         # shellcheck disable=SC2086
-        designbot --render "$VIZ_SCRIPT" --output /dev/null \
-            -- "$OUTPUT_UFO" "$REFERENCE_UFO" "$WORK_DIR" $weakest 2>/dev/null \
-            && echo "Viz saved to $WORK_DIR/viz_uni*.png"
+        if designbot --render "$VIZ_SCRIPT" --output /dev/null \
+            -- "$OUTPUT_UFO" "$REFERENCE_UFO" "$WORK_DIR" $weakest 2>/dev/null; then
+            echo "Viz saved to $WORK_DIR/viz_uni*.png"
+        fi
     fi
 fi

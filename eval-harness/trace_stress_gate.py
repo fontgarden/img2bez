@@ -236,23 +236,18 @@ def main() -> int:
             "final outline repairs "
             f"{diagnostics['final_outline_repairs']} < {args.min_final_repairs}"
         )
-    if (
-        args.min_raster_iou is not None
-        and reference_metrics["raster_iou"] is not None
-        and reference_metrics["raster_iou"] < args.min_raster_iou
-    ):
-        failures.append(
-            f"raster IoU {reference_metrics['raster_iou']:.1f}% < {args.min_raster_iou:.1f}%"
-        )
-    if (
-        args.min_eval_score is not None
-        and reference_metrics["eval_score"] is not None
-        and reference_metrics["eval_score"] < args.min_eval_score
-    ):
-        failures.append(
-            "eval score "
-            f"{reference_metrics['eval_score']:.3f} < {args.min_eval_score:.3f}"
-        )
+    iou = reference_metrics["raster_iou"]
+    if args.min_raster_iou is not None:
+        if iou is None:
+            failures.append(f"trace did not report raster IoU; see {trace_log}")
+        elif iou < args.min_raster_iou:
+            failures.append(f"raster IoU {iou:.1f}% < {args.min_raster_iou:.1f}%")
+    score = reference_metrics["eval_score"]
+    if args.min_eval_score is not None:
+        if score is None:
+            failures.append(f"trace did not report an eval score; see {trace_log}")
+        elif score < args.min_eval_score:
+            failures.append(f"eval score {score:.3f} < {args.min_eval_score:.3f}")
     if (
         args.max_final_divergences is not None
         and diagnostics["final_outline_divergences"] > args.max_final_divergences
@@ -344,12 +339,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--min-raster-iou",
         type=float,
-        help="Fail if the composite trace/reference raster IoU is below this percent.",
+        help="Require a composite trace/reference raster IoU at or above this percent.",
     )
     parser.add_argument(
         "--min-eval-score",
         type=float,
-        help="Fail if the composite vector evaluation score is below this value.",
+        help="Require a composite vector evaluation score at or above this value.",
     )
     parser.add_argument(
         "--glyph-oncurve-ratio",

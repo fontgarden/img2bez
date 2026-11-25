@@ -36,29 +36,18 @@ if ! render_out=$(python3 "$SCRIPT_DIR/render_glyph.py" \
     exit 1
 fi
 
-target_height=$(echo "$render_out" | grep "^target_height=" | cut -d= -f2)
-y_offset=$(echo "$render_out" | grep "^y_offset=" | cut -d= -f2)
-advance_width=$(echo "$render_out" | grep "^advance_width=" | cut -d= -f2)
+target_height=$(sed -n 's/^target_height=//p' <<< "$render_out")
+y_offset=$(sed -n 's/^y_offset=//p' <<< "$render_out")
+advance_width=$(sed -n 's/^advance_width=//p' <<< "$render_out")
 
-if [ -z "$target_height" ] || [ -z "$y_offset" ]; then
+if [ -z "$target_height" ] || [ -z "$y_offset" ] || [ -z "$advance_width" ]; then
     echo "ERROR: render produced no target metrics"
     echo "$render_out"
     exit 1
 fi
 
 rm -rf "$OUTPUT_UFO"
-cp -r "$REFERENCE_UFO" "$OUTPUT_UFO"
-rm -f "$OUTPUT_UFO/glyphs"/*.glif
-python3 - "$OUTPUT_UFO" <<'PY'
-import os
-import plistlib
-import sys
-
-ufo = sys.argv[1]
-path = os.path.join(ufo, "glyphs", "contents.plist")
-with open(path, "wb") as f:
-    plistlib.dump({}, f)
-PY
+python3 "$SCRIPT_DIR/prepare_output_ufo.py" "$REFERENCE_UFO" "$OUTPUT_UFO"
 
 ref_glif=$(python3 - "$REFERENCE_UFO" "$GLYPH" <<'PY'
 import os
