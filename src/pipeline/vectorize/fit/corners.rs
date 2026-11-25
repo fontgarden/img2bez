@@ -295,8 +295,9 @@ pub(super) fn count_turn_spikes(
 
 /// Detect corners: central turn over threshold, window turn at a
 /// designed-corner angle, central turn dominating the window; one vertex
-/// per cluster by non-max suppression. The window widens with sigma so
-/// heavier smoothing still collects the full turn.
+/// per cluster by non-max suppression within `suppression` samples. The
+/// window widens with sigma so heavier smoothing still collects the full
+/// turn.
 pub(super) fn detect_corners(
     turns: &[f64],
     smoothed: &[(f64, f64)],
@@ -304,6 +305,7 @@ pub(super) fn detect_corners(
     corner_deg: f64,
     sigma: f64,
     corner_smear: bool,
+    suppression: usize,
 ) -> Vec<usize> {
     let central_min = corner_deg.to_radians();
     let total_min = CORNER_MIN_TOTAL_TURN_DEG.to_radians();
@@ -544,13 +546,12 @@ pub(super) fn detect_corners(
         })
         .collect();
     // Non-max suppression: within each cluster of nearby candidates keep
-    // the sharpest vertex. Two corners closer than the window that holds
-    // the turn of one corner cannot be told apart.
+    // the sharpest vertex.
     candidates.sort_unstable();
     let mut keep: Vec<usize> = Vec::new();
     for &i in &candidates {
         if let Some(&last) = keep.last()
-            && (i + n - last) % n <= half
+            && (i + n - last) % n <= suppression
         {
             if turns[i].abs() > turns[last].abs() {
                 *keep.last_mut().unwrap() = i;
@@ -563,7 +564,7 @@ pub(super) fn detect_corners(
     if keep.len() >= 2 {
         let first = keep[0];
         let last = *keep.last().unwrap();
-        if (first + n - last) % n <= half {
+        if (first + n - last) % n <= suppression {
             if turns[first].abs() >= turns[last].abs() {
                 keep.pop();
             } else {

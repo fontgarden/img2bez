@@ -41,11 +41,12 @@
 //! The corner is accepted when the boundary before smoothing is within
 //! the distance that the raster can move a sharp corner of that turn
 //! (`oracle::corner_retreat`) plus the resolution of the boundary samples.
-//! A larger distance means the source has a drawn round there. The plan
-//! makes the same measurement on every corner candidate before it decides
-//! the structure ([`retain_sharp_corners`]), so a drawn round gets no
-//! corner split. A corner split that fails the measurement later, with
-//! the final sections, stays on the smoothed boundary.
+//! A larger distance means the source has a drawn round there, and the
+//! corner stays on the smoothed boundary. The plan makes the same
+//! measurement on the corner candidates that it finds only with the
+//! detection windows widened by the edge softness
+//! ([`retain_sharp_corners`]), so a tight curve in a soft raster gets no
+//! corner split.
 //!
 //! Fallbacks:
 //! * A section with less support outside the zone than the distance to
@@ -305,13 +306,17 @@ fn distance_to_boundary(
 }
 
 /// The corner candidates that the boundary shows to be sharp corners or
-/// cannot measure. `candidates` are sample indices in ascending order.
+/// cannot measure. `candidates` are sample indices in ascending order:
+/// the candidates that the detection finds only with the windows widened
+/// by the edge softness. `fixed` are the corners that the detection finds
+/// without that; they stay, and they end the stretches that the
+/// candidates are measured with.
 ///
 /// Candidates closer to each other than the support of two edge kernels
 /// are one feature for the raster: it cannot resolve them. Each such
 /// group, and each single candidate, is measured with the end models of
 /// the two stretches of the boundary next to it, up to the neighboring
-/// groups:
+/// groups and fixed corners:
 ///
 /// * The models meet farther from the boundary than the raster can move
 ///   a sharp corner of that turn, or they do not meet within their reach:
@@ -325,6 +330,7 @@ fn distance_to_boundary(
 ///   settle: the group cannot be measured, and all of its candidates stay.
 pub(super) fn retain_sharp_corners(
     candidates: Vec<usize>,
+    fixed: &[usize],
     boundary: &[(f64, f64)],
     rounding: &Rounding,
     corner_deg: f64,
@@ -365,19 +371,24 @@ pub(super) fn retain_sharp_corners(
     let mut keep = vec![true; m];
     for (gi, &(first, last)) in groups.iter().enumerate() {
         let (c_first, c_last) = (candidates[first], candidates[last]);
-        let before =
-            candidates[groups[(gi + groups.len() - 1) % groups.len()].1];
-        let after = candidates[groups[(gi + 1) % groups.len()].0];
         let own = if first == last {
             0
         } else {
             span(c_first, c_last)
         };
-        let (back_len, ahead_len) = if groups.len() == 1 {
-            (n - own, n - own)
-        } else {
-            (span(before, c_first), span(c_last, after))
-        };
+        // The stretches end at the nearest fixed corner or candidate of
+        // another group on each side.
+        let others = groups
+            .iter()
+            .enumerate()
+            .filter(|&(gj, _)| gj != gi)
+            .flat_map(|(_, &(f, l))| [candidates[f], candidates[l]])
+            .chain(fixed.iter().copied());
+        let (mut back_len, mut ahead_len) = (n - own, n - own);
+        for limit in others {
+            back_len = back_len.min(span(limit, c_first));
+            ahead_len = ahead_len.min(span(c_last, limit));
+        }
         let back = EndModel::of_section(
             boundary, rounding, c_first, false, back_len, true, false,
         );
@@ -614,12 +625,13 @@ mod tests {
         };
         let (sharp, corners) = square(0.0);
         assert_eq!(
-            retain_sharp_corners(corners.clone(), &sharp, &rounding, 12.0),
+            retain_sharp_corners(corners.clone(), &[], &sharp, &rounding, 12.0),
             corners
         );
         let (round, middles) = square(20.0);
         assert!(
-            retain_sharp_corners(middles, &round, &rounding, 12.0).is_empty()
+            retain_sharp_corners(middles, &[], &round, &rounding, 12.0)
+                .is_empty()
         );
     }
 
@@ -634,13 +646,15 @@ mod tests {
             edge_sigma: 4.0,
         };
         assert_eq!(
-            retain_sharp_corners(middles.clone(), &round, &soft, 12.0),
+            retain_sharp_corners(middles.clone(), &[], &round, &soft, 12.0),
             middles
         );
         let crisp = Rounding {
             smooth_sigma: 1.2,
             edge_sigma: 0.5,
         };
-        assert!(retain_sharp_corners(middles, &round, &crisp, 12.0).is_empty());
+        assert!(
+            retain_sharp_corners(middles, &[], &round, &crisp, 12.0).is_empty()
+        );
     }
 }

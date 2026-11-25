@@ -13,7 +13,7 @@ use super::reconstruct::{
 };
 use super::runs::{detect_straight_runs, drop_arc_chain_runs};
 use super::{
-    CURVATURE_SIGMA, ContourPlan, EXTREMUM_PROMINENCE,
+    CORNER_WINDOW, CURVATURE_SIGMA, ContourPlan, EXTREMUM_PROMINENCE,
     EXTREMUM_PROMINENCE_FRAC, EXTREMUM_REFINE_WINDOW, EXTREMUM_SPACING_FRAC,
     EXTREMUM_STANDOFF, INFLECTION_BOUNDARY_MARGIN, INFLECTION_MAX_RADIUS,
     INFLECTION_MIN_SIDE_TURN_DEG, INFLECTION_REACH, INFLECTION_STANDOFF,
@@ -66,24 +66,51 @@ pub(in crate::pipeline::vectorize) fn plan_contour(
         smoothed = gaussian_smooth_closed(&resampled, sigma);
         turns = vertex_turns(&smoothed);
     }
-    // The raster spreads the turn of a corner before the smoothing does:
-    // the two Gaussians compose, and their variances add. The detection
-    // windows scale with the combined deviation.
     let rounding = Rounding {
         smooth_sigma: sigma,
         edge_sigma: edge_softness,
     };
+    let mut corners = detect_corners(
+        &turns,
+        &smoothed,
+        n,
+        corner_deg,
+        sigma,
+        corner_smear,
+        CORNER_WINDOW,
+    );
+    // The raster spreads the turn of a corner before the smoothing does:
+    // the two Gaussians compose, and their variances add. A second
+    // detection with windows for the combined deviation finds the corners
+    // that a soft raster spread too far for the first one. A tight curve
+    // passes those wider windows too, so each added candidate is measured
+    // on the boundary (`retain_sharp_corners`).
     let turn_sigma = rounding.turn_sigma();
-    let corners = detect_corners(
+    let wide_window = CORNER_WINDOW
+        .max((GAUSSIAN_SUPPORT_SIGMAS * turn_sigma).ceil() as usize);
+    let added: Vec<usize> = detect_corners(
         &turns,
         &smoothed,
         n,
         corner_deg,
         turn_sigma,
         corner_smear,
-    );
-    let corners =
-        retain_sharp_corners(corners, &resampled, &rounding, corner_deg);
+        wide_window,
+    )
+    .into_iter()
+    .filter(|&c| {
+        corners.iter().all(|&k| {
+            let d = (c + n - k) % n;
+            d.min(n - d) > wide_window
+        })
+    })
+    .collect();
+    if !added.is_empty() {
+        corners.extend(retain_sharp_corners(
+            added, &corners, &resampled, &rounding, corner_deg,
+        ));
+        corners.sort_unstable();
+    }
     // Soft photographic sources keep their tight ink rounds smooth: the
     // rounding is wear, not a designed vertex.
     let (brackets, rounds) = if soft_source {
