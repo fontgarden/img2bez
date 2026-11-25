@@ -187,3 +187,57 @@ improvements beyond that floor.
   nearly-straight fitted cubics are demoted back to lines. The focused gate
   passes with mean structural score `0.898` (from current `0.896`), improving
   `ampersand`, `a`, and `s` with no protected-glyph regressions.
+
+## Pinned three-font comparison
+
+Use this corpus to check whether a change helps across different drawing styles.
+The manifest `font_corpus.json` pins the revisions and UFO paths. Place checkouts
+of `eliheuer/virtua-grotesk`, `BlackFoundryCom/InriaFonts` (directory
+`inriafonts`) and `eliheuer/blocksync` beside this repository, or pass their
+parent directory with `--repo-root`. The runner reads the pinned Git objects, so
+uncommitted font edits do not affect the results.
+
+From the repository root, build both binaries and run a training comparison:
+
+```sh
+cargo build --release --locked
+cargo build --release --locked --manifest-path eval-harness/render-glyph/Cargo.toml
+python3 eval-harness/run_font_corpus.py --split train --out eval-harness/runs/train-default
+python3 eval-harness/run_font_corpus.py --split train --out eval-harness/runs/train-accuracy2 -- --accuracy 2
+python3 eval-harness/compare_structural_runs.py train-default train-accuracy2
+.venv-eval-harness/bin/python eval-harness/research_proof.py eval-harness/runs/train-accuracy2
+```
+
+Use a fresh output directory for each run. For a code change, supply the
+corresponding executable with `--binary`. Freeze the candidate before repeating
+the comparison with `--split holdout`. Use `--split all` for a combined proof.
+Each run saves its settings and binary hashes, per-glyph metrics, input rasters
+and GLIFs. The HTML proof shows the source and traced control points at the same
+scale. Raster IoU comes from the CLI, rounded to 0.1% per case. The structural
+score includes point and segment counts, reference-point proximity, line mix
+and horizontal/vertical handle alignment. Read the individual measures alongside
+the score, particularly for italic outlines.
+
+### First experiment, 2026-11-25
+
+At tracer revision `3fe83ff`, some clean traces contained fewer straight
+segments than their sources. We tried reducing the fit tolerance from the
+default 4 to 2 at 700 px. Each font contributed seven training and three
+held-out glyphs. Blocksync uses C on holdout because its lowercase s is drawn
+with the uppercase S outline. The figures below are unweighted case means.
+
+| Split | Font | Structure, default → 2 | Raster IoU, default → 2 |
+| --- | --- | --- | --- |
+| Train | Virtua Grotesk Regular | .9610 → .9558 | 98.90% → 99.03% |
+| Train | Inria Serif Italic | .8773 → .8792 | 96.73% → 97.43% |
+| Train | Blocksync Regular | .9062 → .9160 | 98.67% → 98.86% |
+| Holdout | Virtua Grotesk Regular | .9702 → .9702 | 98.53% → 98.60% |
+| Holdout | Inria Serif Italic | .8669 → .8628 | 96.50% → 96.73% |
+| Holdout | Blocksync Regular | .8963 → .9223 | 98.63% → 98.80% |
+
+Retain the default. The candidate improved the structural score on eight cases,
+lowered it on eight and tied on fourteen. On training glyphs the total on-curve
+count rose from 447 to 454 and the average handle-alignment score fell from
+.925 to .909. The two held-out structural gains came from Blocksync C and v.
+This experiment covers clean renders at one size. Future tuning against these
+results needs fresh holdout outlines for an independent check.

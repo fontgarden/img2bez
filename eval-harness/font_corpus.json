@@ -1,0 +1,28 @@
+{
+  "height": 700,
+  "splits": {
+    "train": ["ampersand", "a", "e", "s", "R", "O", "n"],
+    "holdout": ["S", "B", "v"]
+  },
+  "fonts": [
+    {
+      "family": "Virtua Grotesk Regular",
+      "repo": "virtua-grotesk",
+      "revision": "f7b37c7570eda271b8f616ea81fcd3187c7778b2",
+      "ufo": "sources/VirtuaGrotesk-Regular.ufo"
+    },
+    {
+      "family": "Inria Serif Italic",
+      "repo": "inriafonts",
+      "revision": "95a529cee87d8be884632644d3d37ad28512be28",
+      "ufo": "masters/INRIA-SERIF/InriaSerif-Italic.ufo"
+    },
+    {
+      "family": "Blocksync Regular",
+      "repo": "blocksync",
+      "split_overrides": {"holdout": ["C", "B", "v"]},
+      "revision": "687e2e0f046b3fa05f45770160d45908d85c1b8c",
+      "ufo": "sources/Blocksync-Regular.ufo"
+    }
+  ]
+}

@@ -19,6 +19,8 @@ def main() -> int:
     after = load_report(resolve_report(args.after))
 
     glyphs = sorted(set(before) | set(after))
+    if not glyphs:
+        raise SystemExit("ERROR: neither report contains successful cases")
     print(f"before: {args.before}")
     print(f"after:  {args.after}")
     print("")
@@ -70,7 +72,7 @@ def main() -> int:
         print(f"glyphs_improved: {improved}")
         print(f"glyphs_worsened: {worsened}")
 
-    return 0
+    return int(before.keys() != after.keys())
 
 
 def parse_args() -> argparse.Namespace:
@@ -84,7 +86,9 @@ def resolve_report(value: str) -> Path:
     path = Path(value)
     candidates = [
         path / "structural_report.tsv",
+        path / "results.tsv",
         path,
+        Path("eval-harness") / "runs" / value / "results.tsv",
         Path("eval-harness") / "runs" / value / "structural_report.tsv",
     ]
     for candidate in candidates:
@@ -96,7 +100,15 @@ def resolve_report(value: str) -> Path:
 def load_report(path: Path) -> dict[str, dict[str, str]]:
     with open(path, "r", encoding="utf-8", newline="") as f:
         rows = list(csv.DictReader(f, delimiter="\t"))
-    return {row["glyph"]: row for row in rows if row.get("status") == "ok"}
+    report = {}
+    for row in rows:
+        if row.get("status", "ok") != "ok":
+            continue
+        key = f"{row['repo']}/{row['glyph']}" if "repo" in row else row["glyph"]
+        if key in report:
+            raise SystemExit(f"ERROR: duplicate case {key} in {path}")
+        report[key] = row
+    return report
 
 
 def delta_float(after: str, before: str) -> float:
