@@ -11,7 +11,7 @@ use super::corners::{
 use super::reconstruct::{
     GAUSSIAN_SUPPORT_SIGMAS, Rounding, retain_sharp_corners,
 };
-use super::runs::{detect_straight_runs, drop_arc_chain_runs};
+use super::runs::detect_straight_runs;
 use super::{
     CORNER_WINDOW, CURVATURE_SIGMA, ContourPlan, EXTREMUM_PROMINENCE,
     EXTREMUM_PROMINENCE_FRAC, EXTREMUM_REFINE_WINDOW, EXTREMUM_SPACING_FRAC,
@@ -121,7 +121,6 @@ pub(in crate::pipeline::vectorize) fn plan_contour(
         )
     };
     let runs = detect_straight_runs(&smoothed, &turns, &corners, n);
-    let runs = drop_arc_chain_runs(runs, &smoothed, &turns, n);
 
     // Stage 3: assemble splits. Run endpoints snap onto nearby existing
     // splits so corner-rounding zones don't produce curve slivers.
