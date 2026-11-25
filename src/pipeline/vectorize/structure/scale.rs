@@ -8,12 +8,17 @@
 //! - `softness`: width of the gray ramp at the iso level,
 //!   `(paper - ink) / |grad I|`, median over the boundary (px).
 //! - `noise`: the 90th percentile of the residual of the raw boundary
-//!   against a local quadratic over a window of 4 x softness (px). A
-//!   percentile and not a standard deviation (and not the 99th, which
-//!   reads the corners of rectilinear glyphs): the error of a rendered
-//!   boundary is correlated along the edge, and the median absolute
-//!   residual (0.006 px at the median glyph of the corpus) is far under
-//!   the deviation of source lines (36% of them exceed 3 times it).
+//!   against a local quadratic over a window of 4 x softness (px), over
+//!   the samples of all contours where the window can see the rendering
+//!   error (see `NOISE_MIN_PERIODS`). A percentile and not a standard
+//!   deviation (and not the 99th, which reads the corners of rectilinear
+//!   glyphs): the error of a rendered boundary is correlated along the
+//!   edge. On an edge near a pixel axis the error is a function of the
+//!   slowly advancing sub-pixel phase: the local quadratic absorbs it, and
+//!   the residual there is zero whatever the error. Before these samples
+//!   were excluded, the noise of a rectilinear contour was the 8-bit
+//!   quantization floor (0.002 px) while its diagonal edges deviate by
+//!   0.05 px.
 //!
 //! All four are measured, not set. They depend on the image only, so the
 //! same glyph rendered at another size gives the same values in em units.
@@ -30,6 +35,12 @@ const NOISE_WINDOW_SOFTNESS: f64 = 4.0;
 const OPPOSITE_SIDES: f64 = 1.732;
 /// Quantile of the absolute local-quadratic residual taken as the noise.
 const NOISE_QUANTILE: f64 = 0.9;
+/// Periods of the rendering error per noise window from which the window
+/// quadratic keeps at least half of the error in its leave-one-out
+/// residual (a sinusoid of random phase: 1.38 periods).
+const NOISE_MIN_PERIODS: f64 = 1.38;
+/// Fewest residuals that the noise quantile is taken over.
+const NOISE_MIN_SAMPLES: usize = 8;
 /// Percentiles of the luma histogram taken as the ink and paper levels.
 const LEVEL_PERCENTILE: f64 = 0.005;
 
@@ -78,33 +89,41 @@ impl Scale {
         // Floor: the position quantum of 8-bit luma on the ramp, as the
         // standard deviation of a uniform quantization error.
         let floor = softness.max(1.0) / (255.0 * 12f64.sqrt());
-        let per_contour: Vec<Option<(f64, usize)>> = contours
+        // The rendering error of an edge is a periodic function of the
+        // sub-pixel phase of the edge, which advances by `s` (the sine of
+        // the angle between the edge and the nearer pixel axis) per pixel
+        // of arc. The window quadratic absorbs an error that completes too
+        // few periods inside the window, so only the samples with at least
+        // NOISE_MIN_PERIODS periods per window measure the error; on an
+        // axis-aligned edge the residual is zero whatever the error. The
+        // error is a property of the rendering, so the noise is pooled
+        // over the contours of the image.
+        let local: Vec<(f64, f64)> = contours
             .iter()
-            .map(|c| {
-                contour_noise(&c.points, window).map(|(v, k)| (v.max(floor), k))
-            })
+            .filter_map(|c| local_residuals(&c.points, window))
+            .flatten()
+            .filter(|(r, _)| r.is_finite())
             .collect();
-        // Image noise: median of the per-contour values, weighted by the
-        // number of samples.
-        let mut weighted: Vec<(f64, usize)> =
-            per_contour.iter().flatten().copied().collect();
-        weighted.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let total: usize = weighted.iter().map(|w| w.1).sum();
-        let mut acc = 0;
-        let mut noise = f64::NAN;
-        for &(v, w) in &weighted {
-            acc += w;
-            if 2 * acc >= total {
-                noise = v;
-                break;
-            }
+        let mut pool: Vec<f64> = local
+            .iter()
+            .filter(|(_, s)| s * window >= NOISE_MIN_PERIODS)
+            .map(|(r, _)| r.abs())
+            .collect();
+        if pool.len() < NOISE_MIN_SAMPLES {
+            // A rectilinear image: no sample measures the error.
+            pool = local.iter().map(|(r, _)| r.abs()).collect();
         }
+        pool.sort_by(f64::total_cmp);
+        let noise = if pool.len() < NOISE_MIN_SAMPLES {
+            f64::NAN
+        } else {
+            quantile(&pool, NOISE_QUANTILE).max(floor)
+        };
         let contours = contours
             .iter()
-            .zip(&per_contour)
-            .map(|(c, pc)| ContourScale {
+            .map(|c| ContourScale {
                 perimeter: perimeter(&c.points),
-                noise: pc.map(|p| p.0).unwrap_or(noise),
+                noise,
             })
             .collect();
         Scale {
@@ -200,6 +219,51 @@ fn stroke_widths(
     invert: bool,
     contours: &[SubpixelContour],
 ) -> (f64, f64) {
+    // The distance transform breaks ties between equidistant background
+    // pixels in scan order, so the ridge pixels of a mirrored image are
+    // not the mirrored ridge pixels. The widths are pooled over the image
+    // and its three mirror and half-turn images: the pool is the same for
+    // every image of that group.
+    let (iw, ih) = gray.dimensions();
+    let (fw, fh) = (iw as f64, ih as f64);
+    let mut widths = Vec::new();
+    for (fx, fy) in [(false, false), (true, false), (false, true), (true, true)]
+    {
+        let mut img = gray.clone();
+        if fx {
+            image::imageops::flip_horizontal_in_place(&mut img);
+        }
+        if fy {
+            image::imageops::flip_vertical_in_place(&mut img);
+        }
+        let cs: Vec<SubpixelContour> = contours
+            .iter()
+            .map(|c| SubpixelContour {
+                points: c
+                    .points
+                    .iter()
+                    .map(|&(x, y)| {
+                        (
+                            if fx { fw - x } else { x },
+                            if fy { fh - y } else { y },
+                        )
+                    })
+                    .collect(),
+            })
+            .collect();
+        widths.extend(ridge_widths(&img, threshold, invert, &cs));
+    }
+    widths.sort_by(f64::total_cmp);
+    (quantile(&widths, 0.5), quantile(&widths, 0.1))
+}
+
+/// Twice the ridge distance of every medial pixel of one image.
+fn ridge_widths(
+    gray: &GrayImage,
+    threshold: u8,
+    invert: bool,
+    contours: &[SubpixelContour],
+) -> Vec<f64> {
     let (w, h) = gray.dimensions();
     let (w, h) = (w as usize + 2, h as usize + 2);
     // Padded mask: a background border of one pixel.
@@ -303,14 +367,20 @@ fn stroke_widths(
             // that of a neighbour lie on opposite sides of the stroke. The
             // branches of the medial axis into corners (sides at 90 degrees
             // or less) do not count.
+            // Both neighbours on each axis are tested, so that a mirrored
+            // image finds the same medial pixels.
             let f = feat[y * w + x];
-            let Some(&(dx, dy)) = dirs.iter().find(|&&(dx, dy)| {
+            let opposite = |dx: isize, dy: isize| {
                 let g = feat[(y as isize + dy) as usize * w
                     + (x as isize + dx) as usize];
                 let sep =
                     (f.0 as f64 - g.0 as f64).hypot(f.1 as f64 - g.1 as f64);
                 sep >= (OPPOSITE_SIDES * d0).max(2.0)
-            }) else {
+            };
+            let Some(&(dx, dy)) = dirs
+                .iter()
+                .find(|&&(dx, dy)| opposite(dx, dy) || opposite(-dx, -dy))
+            else {
                 continue;
             };
             let f0 = boundary_dist(x, y);
@@ -327,8 +397,7 @@ fn stroke_widths(
             widths.push(2.0 * peak.max(f0));
         }
     }
-    widths.sort_by(f64::total_cmp);
-    (quantile(&widths, 0.5), quantile(&widths, 0.1))
+    widths
 }
 
 /// Ramp width at the iso level: `(paper - ink) / |grad|` at each boundary
@@ -390,12 +459,16 @@ fn softness(gray: &GrayImage, contours: &[SubpixelContour]) -> f64 {
     quantile(&ramps, 0.5)
 }
 
-/// Robust noise of one raw ring: at each point, the residual against a
-/// quadratic fitted (without the point) to the normal offsets of the
-/// points within half the window on each side, scaled by the prediction
-/// variance of the fit; the [`NOISE_QUANTILE`] of the absolute residuals.
-/// Returns the noise and the number of points used.
-fn contour_noise(points: &[(f64, f64)], window: f64) -> Option<(f64, usize)> {
+/// Local residuals of one raw ring: at each point, the signed offset of
+/// the point from a quadratic fitted (without the point) to the normal
+/// offsets of the points within half the window on each side, scaled by
+/// the prediction variance of the fit, and the phase rate of the window
+/// chord (the smaller of its absolute direction components). NaN where
+/// the fit is undefined; `None` for a ring too short for the window.
+pub(super) fn local_residuals(
+    points: &[(f64, f64)],
+    window: f64,
+) -> Option<Vec<(f64, f64)>> {
     let n = points.len();
     if n < 16 {
         return None;
@@ -424,7 +497,7 @@ fn contour_noise(points: &[(f64, f64)], window: f64) -> Option<(f64, usize)> {
             d
         }
     };
-    let mut res = Vec::with_capacity(n);
+    let mut res = vec![(f64::NAN, 0.0); n];
     for i in 0..n {
         let mut lo = -1isize;
         while arc(i, lo - 1) >= -half && (-lo as usize) < n / 4 {
@@ -443,6 +516,19 @@ fn contour_noise(points: &[(f64, f64)], window: f64) -> Option<(f64, usize)> {
         }
         let (tx, ty) = (tx / tl, ty / tl);
         let c = points[i];
+        // Phase rate: the smaller of the rates of the two halves of the
+        // window, so that a corner between two edges along the pixel axes
+        // (a diagonal window chord) does not count as a sloped edge.
+        let rate = |a: (f64, f64), b: (f64, f64)| {
+            let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+            let l = dx.hypot(dy);
+            if l < 1e-9 {
+                0.0
+            } else {
+                (dx.abs() / l).min(dy.abs() / l)
+            }
+        };
+        let s_rate = rate(pa, c).min(rate(c, pb));
         // Local frame: t along the chord, u normal, origin at point i.
         let frame = |p: (f64, f64)| {
             let (dx, dy) = (p.0 - c.0, p.1 - c.1);
@@ -476,13 +562,9 @@ fn contour_noise(points: &[(f64, f64)], window: f64) -> Option<(f64, usize)> {
         // Prediction at t = 0 is the constant term; its variance factor
         // is inv[0][0].
         let c0 = inv[0][0] * r[0] + inv[0][1] * r[1] + inv[0][2] * r[2];
-        res.push((c0).abs() / (1.0 + inv[0][0]).sqrt());
+        res[i] = (-c0 / (1.0 + inv[0][0]).sqrt(), s_rate);
     }
-    if res.len() < 8 {
-        return None;
-    }
-    res.sort_by(f64::total_cmp);
-    Some((quantile(&res, NOISE_QUANTILE), res.len()))
+    Some(res)
 }
 
 pub(super) fn inverse3(a: &[[f64; 3]; 3]) -> Option<[[f64; 3]; 3]> {

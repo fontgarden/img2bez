@@ -7,8 +7,11 @@
 //! `D(m) = (N / n) * sum r_k^2 / (2 sigma^2)`: `r_k` the distance of raw
 //! sample k to the fitted primitive, `sigma` the noise, `N` the arc length
 //! in softness units, `n` the sample count, `N_c` the contour perimeter in
-//! softness units. Curve when `llr > 0`. The ends are fixed; the cubic has
-//! free handles (two parameters more than the line).
+//! softness units. Curve when `llr > 0`. The ends are fixed up to one
+//! common offset along the chord normal, which both models fit (a
+//! nuisance parameter: the component of the rendering error that is
+//! constant along an edge); the cubic has free handles (two parameters
+//! more than the line).
 
 /// Weight of the parameter penalty (1 is BIC).
 pub(crate) const SPAN_BETA: f64 = 1.0;
@@ -60,47 +63,77 @@ fn bez_d(p: &[(f64, f64); 4], t: f64) -> ((f64, f64), (f64, f64)) {
     (first, second)
 }
 
-/// Least-squares cubic with fixed ends through `q` at parameters `u`.
+/// Solve the symmetric positive system `a x = b` by Gaussian elimination
+/// with partial pivoting; `None` when it is singular.
+fn solve5(mut a: [[f64; 5]; 5], mut b: [f64; 5]) -> Option<[f64; 5]> {
+    for c in 0..5 {
+        let p =
+            (c..5).max_by(|&i, &j| a[i][c].abs().total_cmp(&a[j][c].abs()))?;
+        if a[p][c].abs() < 1e-12 {
+            return None;
+        }
+        a.swap(c, p);
+        b.swap(c, p);
+        for r in c + 1..5 {
+            let f = a[r][c] / a[c][c];
+            for k in c..5 {
+                a[r][k] -= f * a[c][k];
+            }
+            b[r] -= f * b[c];
+        }
+    }
+    let mut x = [0.0; 5];
+    for c in (0..5).rev() {
+        let s: f64 = (c + 1..5).map(|k| a[c][k] * x[k]).sum();
+        x[c] = (b[c] - s) / a[c][c];
+    }
+    Some(x)
+}
+
+/// Least-squares cubic through `q` at parameters `u` whose ends are `p0`
+/// and `p3` shifted by one common offset along the unit normal `nv` (the
+/// offset is fitted with the handles).
 fn fit_cubic(
     q: &[(f64, f64)],
     u: &[f64],
     p0: (f64, f64),
     p3: (f64, f64),
+    nv: (f64, f64),
 ) -> [(f64, f64); 4] {
-    let (mut a11, mut a12, mut a22) = (0.0, 0.0, 0.0);
-    let (mut r1, mut r2) = ((0.0, 0.0), (0.0, 0.0));
+    // Unknowns: p1.x, p1.y, p2.x, p2.y, offset.
+    let mut a = [[0.0; 5]; 5];
+    let mut r = [0.0; 5];
     for (k, &t) in u.iter().enumerate() {
         let s = 1.0 - t;
         let b0 = s * s * s;
         let b1 = 3.0 * s * s * t;
         let b2 = 3.0 * s * t * t;
         let b3 = t * t * t;
+        let w = b0 + b3;
         let rx = q[k].0 - b0 * p0.0 - b3 * p3.0;
         let ry = q[k].1 - b0 * p0.1 - b3 * p3.1;
-        a11 += b1 * b1;
-        a12 += b1 * b2;
-        a22 += b2 * b2;
-        r1.0 += b1 * rx;
-        r1.1 += b1 * ry;
-        r2.0 += b2 * rx;
-        r2.1 += b2 * ry;
+        // Rows of the design matrix for the x and y equations.
+        let ex = [b1, 0.0, b2, 0.0, w * nv.0];
+        let ey = [0.0, b1, 0.0, b2, w * nv.1];
+        for i in 0..5 {
+            for j in 0..5 {
+                a[i][j] += ex[i] * ex[j] + ey[i] * ey[j];
+            }
+            r[i] += ex[i] * rx + ey[i] * ry;
+        }
     }
-    let det = a11 * a22 - a12 * a12;
-    let third = |a: (f64, f64), b: (f64, f64), f: f64| {
-        (a.0 + (b.0 - a.0) * f, a.1 + (b.1 - a.1) * f)
+    let Some(x) = solve5(a, r) else {
+        let third =
+            |f: f64| (p0.0 + (p3.0 - p0.0) * f, p0.1 + (p3.1 - p0.1) * f);
+        return [p0, third(1.0 / 3.0), third(2.0 / 3.0), p3];
     };
-    if det.abs() < 1e-12 {
-        return [p0, third(p0, p3, 1.0 / 3.0), third(p0, p3, 2.0 / 3.0), p3];
-    }
-    let p1 = (
-        (a22 * r1.0 - a12 * r2.0) / det,
-        (a22 * r1.1 - a12 * r2.1) / det,
-    );
-    let p2 = (
-        (a11 * r2.0 - a12 * r1.0) / det,
-        (a11 * r2.1 - a12 * r1.1) / det,
-    );
-    [p0, p1, p2, p3]
+    let d = x[4];
+    [
+        (p0.0 + d * nv.0, p0.1 + d * nv.1),
+        (x[0], x[1]),
+        (x[2], x[3]),
+        (p3.0 + d * nv.0, p3.1 + d * nv.1),
+    ]
 }
 
 /// Decide line or cubic for the raw samples `q` of a span from `p0` to
@@ -134,22 +167,26 @@ pub(crate) fn span_model(
     for t in &mut u {
         *t /= arc;
     }
-    // Line: distance to the chord segment.
+    // Both models carry one common normal offset of their ends: the
+    // rendering error of an edge has a component that is constant along
+    // the edge (the error is a function of the sub-pixel phase, which an
+    // edge along a pixel axis does not advance), so the boundary runs
+    // parallel to the source edge at an offset of the order of the noise.
+    // Without it, a cubic with fixed ends gains the whole offset.
     let (cx, cy) = (p1.0 - p0.0, p1.1 - p0.1);
-    let cl2 = cx * cx + cy * cy;
-    let line_r: Vec<f64> = q
+    let cl = cx.hypot(cy);
+    if cl < 1e-9 {
+        return None;
+    }
+    let nv = (-cy / cl, cx / cl);
+    let signed: Vec<f64> = q
         .iter()
-        .map(|p| {
-            let t = if cl2 > 1e-18 {
-                (((p.0 - p0.0) * cx + (p.1 - p0.1) * cy) / cl2).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            (p.0 - p0.0 - t * cx).hypot(p.1 - p0.1 - t * cy)
-        })
+        .map(|p| (p.0 - p0.0) * nv.0 + (p.1 - p0.1) * nv.1)
         .collect();
+    let offset = signed.iter().sum::<f64>() / n as f64;
+    let line_r: Vec<f64> = signed.iter().map(|d| (d - offset).abs()).collect();
     // Cubic: least squares with Newton reparametrization.
-    let mut c = fit_cubic(q, &u, p0, p1);
+    let mut c = fit_cubic(q, &u, p0, p1, nv);
     for _ in 0..4 {
         for (k, t) in u.iter_mut().enumerate() {
             let b = bez(&c, *t);
@@ -161,7 +198,7 @@ pub(crate) fn span_model(
                 *t = (*t - num / den).clamp(0.0, 1.0);
             }
         }
-        c = fit_cubic(q, &u, p0, p1);
+        c = fit_cubic(q, &u, p0, p1, nv);
     }
     let cubic_r: Vec<f64> = q
         .iter()

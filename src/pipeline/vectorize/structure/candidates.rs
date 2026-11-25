@@ -11,6 +11,7 @@
 //! Positions are fractional sample indices on the resampled raw ring.
 
 use super::scale::Scale;
+use crate::pipeline::order::{cmp_by_strength, point_center};
 use crate::pipeline::vectorize::fit::{
     Detections, gaussian_smooth_closed, vertex_turns,
 };
@@ -261,9 +262,17 @@ fn extrema(input: &RingInput) -> Vec<Candidate> {
             let c = v(k);
             for sign in [1.0, -1.0] {
                 let rel = |q: isize| sign * (v(q) - c);
-                // Strict on both sides: a sample equal to a neighbour is a
-                // plateau, handled by the plateau search below.
-                if !(rel(k - 1) < 0.0 && rel(k + 1) < 0.0) {
+                // A maximal run of equal samples (an edge along the axis
+                // keeps the coordinate exactly), strictly above the
+                // samples on both sides; found at its first sample.
+                if rel(k - 1) >= 0.0 {
+                    continue;
+                }
+                let mut run = 1isize;
+                while run < n as isize && rel(k + run) == 0.0 {
+                    run += 1;
+                }
+                if run >= n as isize || rel(k + run) >= 0.0 {
                     continue;
                 }
                 // Prominence: walk each way until a more extreme sample.
@@ -298,15 +307,23 @@ fn extrema(input: &RingInput) -> Vec<Candidate> {
                 // A plateau wider than the fit window is a flat (a line
                 // along the axis): its centre. Otherwise the vertex of a
                 // parabola over the plateau.
-                let vertex = if hi - lo > 2 * fit_h {
-                    centre
-                } else {
-                    parabola_vertex(&|q| v(c0 + q), h)
+                // A plateau centre between two samples gets the mean of
+                // the fits centred on both, so that the reversed ring
+                // gives the same vertex.
+                let fit_at = |c: isize| {
+                    parabola_vertex(&|q| v(c + q), h)
                         .map(|x| {
-                            (c0 as f64 + x)
+                            (c as f64 + x)
                                 .clamp((k + lo) as f64, (k + hi) as f64)
                         })
-                        .unwrap_or(c0 as f64 + off)
+                        .unwrap_or(centre)
+                };
+                let vertex = if hi - lo > 2 * fit_h {
+                    centre
+                } else if off > 0.0 {
+                    0.5 * (fit_at(c0) + fit_at(c0 + 1))
+                } else {
+                    fit_at(c0)
                 };
                 let pos = vertex.rem_euclid(n as f64);
                 out.push(Candidate {
@@ -506,6 +523,8 @@ struct Onset {
     radius: f64,
     /// Largest deviation from the line beyond the onset (px).
     rise: f64,
+    /// Fractional ring index of the onset of a cubic deviation profile.
+    pos_g2: Option<f64>,
 }
 
 /// Fit `d(t) = A max(0, t - t0)^2` to the deviation from the line beyond
@@ -580,10 +599,10 @@ fn onset_fit(
     if m < 6 {
         return None;
     }
-    let sse_at = |t0: f64| -> (f64, f64) {
+    let sse_p = |t0: f64, p: i32| -> (f64, f64) {
         let (mut sdp, mut spp, mut sdd) = (0.0, 0.0, 0.0);
         for q in 0..m {
-            let phi = (ts[q] - t0).max(0.0).powi(2);
+            let phi = (ts[q] - t0).max(0.0).powi(p);
             sdp += ds[q] * phi;
             spp += phi * phi;
             sdd += ds[q] * ds[q];
@@ -594,9 +613,32 @@ fn onset_fit(
         let a = sdp / spp;
         (sdd - a * sdp, a)
     };
+    let sse_at = |t0: f64| sse_p(t0, 2);
     // Grid over the sample positions, the last few excluded so the fit
     // has support beyond the onset.
     let last = m.saturating_sub(3);
+    // The same fit with a cubic onset, `d = A max(0, t - t0)^3`: a join
+    // where the curvature starts at zero (a curve whose first handle is
+    // long, or a G2 join) leaves the line that way, and the quadratic
+    // model puts its onset late, where the deviation reaches the noise.
+    let pos_g2 = {
+        let s3: Vec<f64> = (0..last).map(|q| sse_p(ts[q], 3).0).collect();
+        s3.iter()
+            .enumerate()
+            .min_by(|a, b| a.1.total_cmp(b.1))
+            .filter(|&(b, _)| b > 0 && b + 1 < last)
+            .map(|(b, _)| {
+                let (y0, y1, y2) = (s3[b - 1], s3[b], s3[b + 1]);
+                let den = y0 - 2.0 * y1 + y2;
+                let f = if den > 1e-18 {
+                    ((y0 - y2) / (2.0 * den)).clamp(-1.0, 1.0)
+                } else {
+                    0.0
+                };
+                // Samples are one step apart along the arc.
+                ks[b] as f64 + f * dir as f64
+            })
+    };
     let sses: Vec<f64> = (0..last).map(|q| sse_at(ts[q]).0).collect();
     let (best, _) =
         sses.iter().enumerate().min_by(|a, b| a.1.total_cmp(b.1))?;
@@ -635,6 +677,7 @@ fn onset_fit(
     Some(Onset {
         pos,
         rise,
+        pos_g2,
         se: se.clamp(0.25, 64.0),
         radius: if a.abs() > 1e-12 {
             1.0 / (2.0 * a)
@@ -749,10 +792,15 @@ fn tangents(input: &RingInput) -> Vec<Candidate> {
         return Vec::new();
     }
     let mut intervals = forward_maximal(ring, tau, min_len);
-    let rev: Vec<(f64, f64)> = ring.iter().rev().copied().collect();
+    // The reversed ring keeps sample 0 at index 0: it is the ring that a
+    // mirrored image gives (the canonical start is the same point and the
+    // canonical orientation reverses the order), so the forward scan of a
+    // mirrored image is the backward scan here.
+    let rev: Vec<(f64, f64)> =
+        (0..n).map(|k| ring[((n - k) % n) as usize]).collect();
     for (i, j) in forward_maximal(&rev, tau, min_len) {
-        // Reversed index k is ring index n - 1 - k.
-        let (a, b) = (n - 1 - j, n - 1 - i);
+        // Reversed index k is ring index n - k.
+        let (a, b) = (n - j, n - i);
         let a2 = a.rem_euclid(n);
         intervals.push((a2, b + (a2 - a)));
     }
@@ -764,6 +812,7 @@ fn tangents(input: &RingInput) -> Vec<Candidate> {
     );
     // Onsets of the kept lines: (pos, se, radius, line length px, rms).
     let mut onsets: Vec<(f64, f64, f64, f64, f64)> = Vec::new();
+    let mut onsets_g2: Vec<(f64, f64, f64, f64, f64)> = Vec::new();
     for &(i, je) in &intervals {
         // Onset fits with the line refitted between the onsets.
         let (mut lo, mut hi) = (i as f64, je as f64);
@@ -817,14 +866,49 @@ fn tangents(input: &RingInput) -> Vec<Candidate> {
         }
         for o in [&a, &b] {
             onsets.push((o.pos.rem_euclid(nf), o.se, o.radius, len_px, rms));
+            if let Some(p) = o.pos_g2 {
+                onsets_g2.push((p.rem_euclid(nf), o.se, o.radius, len_px, rms));
+            }
         }
     }
+    let link = input.softness / step;
+    let mut out = emit_onsets(input, onsets, link, 2.0);
+    // Cubic-profile onsets where no quadratic-profile onset is within the
+    // link distance.
+    let primary: Vec<f64> =
+        out.iter().filter(|c| !c.alt).map(|c| c.pos).collect();
+    out.extend(
+        emit_onsets(input, onsets_g2, link, 3.0)
+            .into_iter()
+            .filter(|c| !c.alt)
+            .filter(|c| {
+                primary.iter().all(|&p| {
+                    let d = (c.pos - p).rem_euclid(nf);
+                    d.min(nf - d) > link
+                })
+            }),
+    );
+    out
+}
+
+/// Tangent candidates from onset positions `(pos, se, radius, line length
+/// px, rms)`: single-linkage clusters at `link` samples on the cyclic
+/// ring, each at the mean of its members; `power` is the exponent of the
+/// deviation profile that the onsets were fitted with.
+fn emit_onsets(
+    input: &RingInput,
+    mut onsets: Vec<(f64, f64, f64, f64, f64)>,
+    link: f64,
+    power: f64,
+) -> Vec<Candidate> {
+    let ring = input.ring();
+    let nf = ring.len() as f64;
+    let step = input.step();
     if onsets.is_empty() {
         return Vec::new();
     }
     // Single-linkage clusters of onset positions on the cyclic ring.
     onsets.sort_by(|x, y| x.0.total_cmp(&y.0));
-    let link = input.softness / step;
     let m = onsets.len();
     let gap = |k: usize| -> f64 {
         let a = onsets[k].0;
@@ -849,25 +933,33 @@ fn tangents(input: &RingInput) -> Vec<Candidate> {
             clusters.push(cur);
         }
     }
+    let center = point_center(ring);
     let mut out = Vec::new();
     for cl in clusters {
-        let base = onsets[cl[0]].0;
-        let unwrap = |p: f64| if p < base { p + nf } else { p };
-        let pos = (cl.iter().map(|&k| unwrap(onsets[k].0)).sum::<f64>()
-            / cl.len() as f64)
-            .rem_euclid(nf);
+        // The cluster takes the onset of its longest line, the best
+        // measured one; a mean over the members moves with each member
+        // that a marginal test admits or rejects. Equal lengths are
+        // decided by geometry, so that a mirrored ring takes the same one.
         let se = cl.iter().map(|&k| onsets[k].1).fold(0.0f64, f64::max);
         let best = cl
             .iter()
             .map(|&k| onsets[k])
-            .max_by(|x, y| x.3.total_cmp(&y.3))
+            .max_by(|x, y| {
+                cmp_by_strength(
+                    (x.3, ring_at(ring, x.0)),
+                    (y.3, ring_at(ring, y.0)),
+                    center,
+                )
+            })
             .unwrap();
+        let pos = best.0;
         let ev = vec![
             ("line_stroke", best.3 / input.stroke),
             ("line_rms_noise", best.4 / input.noise),
             ("onset_radius_stroke", best.2.abs() / input.stroke),
             ("se_px", se * step),
             ("lines", cl.len() as f64),
+            ("join_power", power),
         ];
         out.push(Candidate {
             kind: CandidateKind::Tangent,
@@ -971,7 +1063,8 @@ mod tests {
     use image::GrayImage;
 
     /// A "D": a stem from x = 60 to 200 and a half disc of radius 150
-    /// centred at (200, 200), anti-aliased by 4 x 4 supersampling.
+    /// centred at (200, 200), with a spur at one stem corner,
+    /// anti-aliased by 4 x 4 supersampling.
     fn d_shape(mirror: bool) -> GrayImage {
         let (w, h) = (420u32, 400u32);
         let inside = |x: f64, y: f64| {
@@ -979,7 +1072,10 @@ mod tests {
             let stem =
                 (60.0..=200.0).contains(&x) && (50.0..=350.0).contains(&y);
             let bowl = x >= 200.0 && (x - 200.0).hypot(y - 200.0) <= 150.0;
-            stem || bowl
+            // A spur at one stem corner, so that the shape has no mirror
+            // symmetry of its own and the canonical start is unique.
+            let spur = (30.0..=60.0).contains(&x) && (50.0..=80.0).contains(&y);
+            stem || bowl || spur
         };
         GrayImage::from_fn(w, h, |x, y| {
             let mut c = 0;
