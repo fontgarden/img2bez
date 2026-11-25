@@ -447,6 +447,28 @@ fn fit_samples_closed(smoothed: &[(f64, f64)], accuracy: f64) -> BezPath {
     contour_to_bezpath(&c).0
 }
 
+// ── Order-free decisions (see `crate::pipeline::order`) ──────────────
+
+pub(super) use crate::pipeline::order::{
+    cmp_by_strength, cyclic_clusters, point_center as sample_center,
+};
+
+/// [`crate::pipeline::order::reduce_best_first`] over the joints of a
+/// fitted contour (joint `i` starts segment `i`).
+pub(in crate::pipeline::vectorize) fn reduce_best_first<T>(
+    contour: FittedContour,
+    evaluate: impl FnMut(&FittedContour, usize) -> Option<(f64, T)>,
+    apply: impl FnMut(&mut FittedContour, usize, T),
+) -> FittedContour {
+    crate::pipeline::order::reduce_best_first(
+        contour,
+        3,
+        |c: &FittedContour| c.segs.iter().map(|s| (s[0].x, s[0].y)).collect(),
+        evaluate,
+        apply,
+    )
+}
+
 // ── Small helpers ────────────────────────────────────────────────────
 
 /// A closed BezPath connecting the points with straight lines.

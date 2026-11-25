@@ -6,6 +6,8 @@
 
 use kurbo::{BezPath, Line, ParamCurve, PathEl, PathSeg, Point, QuadBez};
 
+use crate::pipeline::order::reduce_best_first;
+
 /// A curve is "straight" when both control points sit within this distance
 /// (font units) of its chord — a fraction of a pixel of AA wobble, not a curve.
 const FLATTEN_MAX_OFFSET: f64 = 3.0;
@@ -144,37 +146,40 @@ fn seg_end_tangent(seg: &PathSeg) -> kurbo::Vec2 {
     }
 }
 
-/// Merge consecutive lines that meet at a negligible angle, dropping the joint.
-fn merge_collinear(mut segs: Vec<PathSeg>) -> Vec<PathSeg> {
+/// Merge consecutive lines that meet at a negligible angle, dropping the
+/// joint; the straightest joint first (see `order::reduce_best_first`).
+fn merge_collinear(segs: Vec<PathSeg>) -> Vec<PathSeg> {
     let cos_min = COLLINEAR_MAX_TURN_DEG.to_radians().cos();
-    loop {
-        let n = segs.len();
-        if n < 2 {
-            break;
-        }
-        let mut merged = false;
-        for i in 0..n {
-            let j = (i + 1) % n;
+    reduce_best_first(
+        segs,
+        2,
+        |segs: &Vec<PathSeg>| {
+            segs.iter()
+                .map(|s| {
+                    let p = s.start();
+                    (p.x, p.y)
+                })
+                .collect()
+        },
+        |segs, j| {
+            let i = (j + segs.len() - 1) % segs.len();
             let (PathSeg::Line(a), PathSeg::Line(b)) = (segs[i], segs[j])
             else {
-                continue;
+                return None;
             };
             let (u, v) = (a.p1 - a.p0, b.p1 - b.p0);
             if u.hypot() < 1e-9 || v.hypot() < 1e-9 {
-                continue;
+                return None;
             }
-            if u.normalize().dot(v.normalize()) >= cos_min {
-                segs[i] = PathSeg::Line(Line::new(a.p0, b.p1));
-                segs.remove(j);
-                merged = true;
-                break;
-            }
-        }
-        if !merged {
-            break;
-        }
-    }
-    segs
+            let cos = u.normalize().dot(v.normalize());
+            (cos >= cos_min).then_some((1.0 - cos, Line::new(a.p0, b.p1)))
+        },
+        |segs, j, merged| {
+            let i = (j + segs.len() - 1) % segs.len();
+            segs[i] = PathSeg::Line(merged);
+            segs.remove(j);
+        },
+    )
 }
 
 /// Distance from `p` to the infinite line through `a`–`b`.

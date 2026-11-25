@@ -11,7 +11,11 @@
 //! the same way (no merging across an inflection). A short line joined
 //! smoothly to a cubic counts as curve material and may absorb.
 
+use std::collections::HashMap;
+
 use kurbo::{BezPath, CubicBez, ParamCurve, PathEl, PathSeg, Point, Vec2};
+
+use crate::pipeline::order::reduce_best_first;
 
 /// Max distance the single cubic may sit from the original two-curve path.
 const MAX_DEVIATION: f64 = 4.0;
@@ -85,76 +89,38 @@ fn simplify_contour(
             }
         }
     }
-    loop {
-        let n = segs.len();
-        if n < 3 {
-            break;
-        }
-        let mut removed = false;
-        for i in 0..n {
-            let prev = (i + n - 1) % n;
-            // Lift a short smooth-joined line (fitter stub) to a cubic so the
-            // merge test can absorb it; only the merged result is committed.
-            let hard_corner_at = |j: usize| -> bool {
-                // Tangent break at the joint before segment j.
-                let pj = (j + n - 1) % n;
-                let (in_d, out_d) =
-                    (seg_end_dir(&segs[pj]), seg_start_dir(&segs[j]));
-                match (in_d, out_d) {
-                    (Some(a), Some(b)) => {
-                        a.dot(b) < TIP_FLANK_BREAK_DEG.to_radians().cos()
-                    }
-                    _ => false,
-                }
-            };
-            let lift = |s: PathSeg, far_hard: bool| -> Option<CubicBez> {
-                match s {
-                    PathSeg::Cubic(c) => Some(c),
-                    PathSeg::Line(l) => {
-                        let v = l.p1 - l.p0;
-                        let cap = if far_hard && !flat_axial(v) {
-                            TIP_FLANK_ABSORB_MAX
-                        } else {
-                            SHORT_LINE_ABSORB_MAX
-                        };
-                        (v.hypot() <= cap).then(|| {
-                            CubicBez::new(
-                                l.p0,
-                                l.p0.lerp(l.p1, 1.0 / 3.0),
-                                l.p0.lerp(l.p1, 2.0 / 3.0),
-                                l.p1,
-                            )
-                        })
-                    }
-                    _ => None,
-                }
-            };
-            // Far ends: the joint before prev, and the joint after i.
-            let (Some(a), Some(b)) = (
-                lift(segs[prev], hard_corner_at(prev)),
-                lift(segs[i], hard_corner_at((i + 1) % n)),
-            ) else {
-                continue;
-            };
-            // At least one side must be a real cubic — two stub lines are a
-            // designed polyline zone, not curve material.
-            if matches!(
-                (segs[prev], segs[i]),
-                (PathSeg::Line(_), PathSeg::Line(_))
-            ) {
-                continue;
-            }
-            if let Some(merged) = try_merge(a, b, extremum_keep_dev) {
-                segs[prev] = PathSeg::Cubic(merged);
-                segs.remove(i);
-                removed = true;
-                break;
-            }
-        }
-        if !removed {
-            break;
-        }
-    }
+    // Merge best-first (lowest deviation): which redundant point goes first
+    // must not depend on where the contour starts or which way it runs. An
+    // evaluation depends only on the two segments and their outer
+    // neighbors, so it is cached across rounds.
+    let mut cache: HashMap<Vec<u64>, Option<(f64, CubicBez)>> = HashMap::new();
+    let segs = reduce_best_first(
+        segs,
+        3,
+        |segs: &Vec<PathSeg>| {
+            segs.iter()
+                .map(|s| {
+                    let p = s.start();
+                    (p.x, p.y)
+                })
+                .collect()
+        },
+        |segs, i| {
+            let n = segs.len();
+            let around = [(i + n - 2) % n, (i + n - 1) % n, i, (i + 1) % n];
+            let key: Vec<u64> =
+                around.iter().flat_map(|&k| seg_bits(&segs[k])).collect();
+            *cache
+                .entry(key)
+                .or_insert_with(|| evaluate_merge(segs, i, extremum_keep_dev))
+        },
+        |segs, i, merged| {
+            let n = segs.len();
+            segs[(i + n - 1) % n] = PathSeg::Cubic(merged);
+            segs.remove(i);
+        },
+    );
+    let mut segs = segs;
     // A lifted line that no merge consumed still has its control points
     // exactly on the chord thirds. Write it back as a line, so that the
     // photo profile keeps straight edges straight.
@@ -171,13 +137,80 @@ fn simplify_contour(
     segs
 }
 
+/// The bit patterns of a segment's points, as a cache key.
+fn seg_bits(seg: &PathSeg) -> Vec<u64> {
+    let pts: Vec<Point> = match *seg {
+        PathSeg::Line(l) => vec![l.p0, l.p1],
+        PathSeg::Quad(q) => vec![q.p0, q.p1, q.p2],
+        PathSeg::Cubic(c) => vec![c.p0, c.p1, c.p2, c.p3],
+    };
+    let mut bits = vec![pts.len() as u64];
+    bits.extend(pts.iter().flat_map(|p| [p.x.to_bits(), p.y.to_bits()]));
+    bits
+}
+
+/// Score dropping the on-curve point that starts segment `i`: the
+/// deviation of the merged cubic, or `None` when the point stays.
+fn evaluate_merge(
+    segs: &[PathSeg],
+    i: usize,
+    extremum_keep_dev: f64,
+) -> Option<(f64, CubicBez)> {
+    let n = segs.len();
+    let prev = (i + n - 1) % n;
+    // Lift a short smooth-joined line (fitter stub) to a cubic so the
+    // merge test can absorb it; only the merged result is committed.
+    let hard_corner_at = |j: usize| -> bool {
+        // Tangent break at the joint before segment j.
+        let pj = (j + n - 1) % n;
+        let (in_d, out_d) = (seg_end_dir(&segs[pj]), seg_start_dir(&segs[j]));
+        match (in_d, out_d) {
+            (Some(a), Some(b)) => {
+                a.dot(b) < TIP_FLANK_BREAK_DEG.to_radians().cos()
+            }
+            _ => false,
+        }
+    };
+    let lift = |s: PathSeg, far_hard: bool| -> Option<CubicBez> {
+        match s {
+            PathSeg::Cubic(c) => Some(c),
+            PathSeg::Line(l) => {
+                let v = l.p1 - l.p0;
+                let cap = if far_hard && !flat_axial(v) {
+                    TIP_FLANK_ABSORB_MAX
+                } else {
+                    SHORT_LINE_ABSORB_MAX
+                };
+                (v.hypot() <= cap).then(|| {
+                    CubicBez::new(
+                        l.p0,
+                        l.p0.lerp(l.p1, 1.0 / 3.0),
+                        l.p0.lerp(l.p1, 2.0 / 3.0),
+                        l.p1,
+                    )
+                })
+            }
+            _ => None,
+        }
+    };
+    // Far ends: the joint before prev, and the joint after i.
+    let a = lift(segs[prev], hard_corner_at(prev))?;
+    let b = lift(segs[i], hard_corner_at((i + 1) % n))?;
+    // At least one side must be a real cubic — two stub lines are a
+    // designed polyline zone, not curve material.
+    if matches!((segs[prev], segs[i]), (PathSeg::Line(_), PathSeg::Line(_))) {
+        return None;
+    }
+    try_merge(a, b, extremum_keep_dev)
+}
+
 /// If the shared point of cubics `a`→`b` is redundant, return the single cubic
 /// that reproduces their path; otherwise `None`.
 fn try_merge(
     a: CubicBez,
     b: CubicBez,
     extremum_keep_dev: f64,
-) -> Option<CubicBez> {
+) -> Option<(f64, CubicBez)> {
     let p = a.p3; // shared on-curve point
     let in_dir = norm(p - a.p2);
     let out_dir = norm(b.p1 - p);
@@ -308,7 +341,7 @@ fn try_merge(
         );
     }
     match best {
-        Some((dev, cand)) if dev <= limit && !protected => Some(cand),
+        Some((dev, cand)) if dev <= limit && !protected => Some((dev, cand)),
         _ => None,
     }
 }
