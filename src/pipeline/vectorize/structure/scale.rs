@@ -7,8 +7,13 @@
 //!   the ink to the sub-pixel boundary, median and 10th percentile (px).
 //! - `softness`: width of the gray ramp at the iso level,
 //!   `(paper - ink) / |grad I|`, median over the boundary (px).
-//! - `noise`: robust residual of the raw boundary against a local quadratic
-//!   over a window of 4 x softness (px).
+//! - `noise`: the 90th percentile of the residual of the raw boundary
+//!   against a local quadratic over a window of 4 x softness (px). A
+//!   percentile and not a standard deviation (and not the 99th, which
+//!   reads the corners of rectilinear glyphs): the error of a rendered
+//!   boundary is correlated along the edge, and the median absolute
+//!   residual (0.006 px at the median glyph of the corpus) is far under
+//!   the deviation of source lines (36% of them exceed 3 times it).
 //!
 //! All four are measured, not set. They depend on the image only, so the
 //! same glyph rendered at another size gives the same values in em units.
@@ -23,6 +28,8 @@ const NOISE_WINDOW_SOFTNESS: f64 = 4.0;
 /// opposite sides of a stroke when they are at least this times d apart
 /// (2 for parallel sides; sqrt(3) when the sides meet at 120 degrees).
 const OPPOSITE_SIDES: f64 = 1.732;
+/// Quantile of the absolute local-quadratic residual taken as the noise.
+const NOISE_QUANTILE: f64 = 0.9;
 /// Percentiles of the luma histogram taken as the ink and paper levels.
 const LEVEL_PERCENTILE: f64 = 0.005;
 
@@ -385,9 +392,9 @@ fn softness(gray: &GrayImage, contours: &[SubpixelContour]) -> f64 {
 
 /// Robust noise of one raw ring: at each point, the residual against a
 /// quadratic fitted (without the point) to the normal offsets of the
-/// points within half the window on each side; median absolute residual
-/// times 1.4826, scaled by the prediction variance of the fit. Returns the
-/// noise and the number of points used.
+/// points within half the window on each side, scaled by the prediction
+/// variance of the fit; the [`NOISE_QUANTILE`] of the absolute residuals.
+/// Returns the noise and the number of points used.
 fn contour_noise(points: &[(f64, f64)], window: f64) -> Option<(f64, usize)> {
     let n = points.len();
     if n < 16 {
@@ -475,7 +482,7 @@ fn contour_noise(points: &[(f64, f64)], window: f64) -> Option<(f64, usize)> {
         return None;
     }
     res.sort_by(f64::total_cmp);
-    Some((1.4826 * quantile(&res, 0.5), res.len()))
+    Some((quantile(&res, NOISE_QUANTILE), res.len()))
 }
 
 pub(super) fn inverse3(a: &[[f64; 3]; 3]) -> Option<[[f64; 3]; 3]> {

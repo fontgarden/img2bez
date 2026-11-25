@@ -19,15 +19,17 @@ use crate::pipeline::vectorize::fit::{
 /// Smoothing of the extremum ring, in softness units.
 const EXTREMUM_SMOOTH_SOFTNESS: f64 = 1.0;
 /// Minimum prominence of an extremum and plateau tolerance, in noise units.
-const EXTREMUM_PROMINENCE_NOISE: f64 = 4.0;
+const EXTREMUM_PROMINENCE_NOISE: f64 = 1.0;
 /// Half-width of the extremum parabola fit, in softness units.
 const EXTREMUM_FIT_SOFTNESS: f64 = 2.0;
 /// Smoothing of the curvature ring, in softness units.
 const CURVATURE_SMOOTH_SOFTNESS: f64 = 1.8;
 /// Lobes of the curvature sign with less integrated turn are merged.
 const INFLECTION_MIN_LOBE_DEG: f64 = 3.0;
-/// Line-consistency tolerance, in noise units.
-const LINE_TOLERANCE_NOISE: f64 = 3.0;
+/// Line-consistency tolerance, in noise units: the design reference of
+/// 1.15 times a 99th-percentile noise, times 2.576 / 1.645 for the 90th
+/// percentile that [`Scale`] measures.
+const LINE_TOLERANCE_NOISE: f64 = 1.8;
 /// Minimum line length, in softness units.
 const LINE_MIN_SOFTNESS: f64 = 4.0;
 /// The onset fit stops where the boundary turns this far from the line...
