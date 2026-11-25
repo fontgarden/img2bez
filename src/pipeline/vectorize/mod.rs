@@ -14,6 +14,7 @@ pub mod joint;
 pub(crate) mod nodes;
 pub(crate) mod oracle;
 pub mod refine;
+pub(crate) mod structure;
 pub mod subpixel;
 
 use image::GrayImage;
@@ -107,6 +108,20 @@ pub(crate) fn trace_subpixel_driven(
     // optional raster-loss refinement target (see `refine`).
     let raster = refine::RasterTarget::new(gray, config.invert, 1.0 / scale);
     let edge_softness = raster.edge_softness(&contours);
+
+    // Shadow structure stage: logs only, when switched on.
+    if structure::enabled()
+        && config.mode != crate::model::config::TraceMode::SmoothG2
+    {
+        structure::run(
+            gray,
+            threshold,
+            config,
+            &contours,
+            config.refine_raster.then_some(&raster),
+            edge_softness,
+        );
+    }
 
     fit_contours(
         &contours,

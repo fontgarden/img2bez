@@ -19,18 +19,15 @@ use super::{
 
 // ── Stage 4: section fitting ─────────────────────────────────────────
 
-/// Fit every piece between adjacent splits: straight runs and short
-/// near-straight sections become lines; curved sections try one
-/// constrained cubic, then an inflection-split pair, then
-/// `fit_open_samples` subdivision. A corner split takes its position and
-/// tangents from `reconstruct_corners`.
-pub(super) fn fit_sections(plan: &ContourPlan, accuracy: f64) -> FittedContour {
+/// The samples of every section of `plan` (the smoothed boundary from
+/// one split to the next, both ends included), and whether the section is
+/// a line.
+fn plan_sections(plan: &ContourPlan) -> Vec<(Vec<Point>, bool)> {
     let smoothed = &plan.smoothed;
     let splits = &plan.splits;
     let n = smoothed.len();
     let ns = splits.len();
-    // The samples of every section, and whether the section is a line.
-    let sections: Vec<(Vec<Point>, bool)> = (0..ns)
+    (0..ns)
         .map(|si| {
             let a = splits[si];
             let b = splits[(si + 1) % ns];
@@ -57,7 +54,29 @@ pub(super) fn fit_sections(plan: &ContourPlan, accuracy: f64) -> FittedContour {
             let is_line = line || short_straight || samples.len() < 3;
             (samples, is_line)
         })
-        .collect();
+        .collect()
+}
+
+/// The reconstructed corner of every split of `plan` that is a corner, as
+/// the section fit places it (`None` for the other splits and for corners
+/// that stay on the smoothed boundary).
+pub(in crate::pipeline::vectorize) fn plan_corner_fits(
+    plan: &ContourPlan,
+) -> Vec<Option<CornerFit>> {
+    let is_line: Vec<bool> =
+        plan_sections(plan).iter().map(|(_, line)| *line).collect();
+    reconstruct_corners(plan, &plan.splits, &is_line)
+}
+
+/// Fit every piece between adjacent splits: straight runs and short
+/// near-straight sections become lines; curved sections try one
+/// constrained cubic, then an inflection-split pair, then
+/// `fit_open_samples` subdivision. A corner split takes its position and
+/// tangents from `reconstruct_corners`.
+pub(super) fn fit_sections(plan: &ContourPlan, accuracy: f64) -> FittedContour {
+    let splits = &plan.splits;
+    let ns = splits.len();
+    let sections = plan_sections(plan);
     let is_line_section: Vec<bool> =
         sections.iter().map(|(_, line)| *line).collect();
     let corners = reconstruct_corners(plan, splits, &is_line_section);

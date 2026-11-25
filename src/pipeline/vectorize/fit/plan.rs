@@ -26,6 +26,30 @@ use super::{
 /// of the 2*pi/n floor of a convex loop with n samples.
 const SMALL_LOOP_TURN_ALLOWANCE: f64 = 1.5;
 
+/// The outputs of the current structure detectors for one contour, before
+/// the standoff filters and the round anchoring of [`plan_contour`].
+pub(in crate::pipeline::vectorize) struct Detections {
+    /// The ring resampled at `SAMPLE_SPACING`, before smoothing.
+    pub(in crate::pipeline::vectorize) resampled: Vec<(f64, f64)>,
+    pub(in crate::pipeline::vectorize) smoothed: Vec<(f64, f64)>,
+    pub(in crate::pipeline::vectorize) turns: Vec<f64>,
+    /// Smoothing sigma (samples) after the adaptive escalation.
+    pub(in crate::pipeline::vectorize) sigma: f64,
+    /// The smoothing and edge rounding that the corner reconstruction uses.
+    pub(in crate::pipeline::vectorize) rounding: Rounding,
+    pub(in crate::pipeline::vectorize) corners: Vec<usize>,
+    pub(in crate::pipeline::vectorize) brackets: Vec<Split>,
+    pub(in crate::pipeline::vectorize) rounds: Vec<(usize, usize)>,
+    /// Straight runs after the arc-chain filter, before snapping.
+    pub(in crate::pipeline::vectorize) runs: Vec<(usize, usize)>,
+    /// Corner, bracket and snapped run-end splits.
+    pub(in crate::pipeline::vectorize) splits: Vec<Split>,
+    pub(in crate::pipeline::vectorize) line_sections: Vec<(usize, usize)>,
+    /// Extrema and inflections found inside the curved pieces, in the
+    /// order of the standoff decision (strongest first).
+    pub(in crate::pipeline::vectorize) extra: Vec<Split>,
+}
+
 /// Stages 1-3 of `trace_contour`: resample, adaptively smooth, and decide the
 /// structure (corners, straight runs, extrema, inflections).
 pub(in crate::pipeline::vectorize) fn plan_contour(
@@ -37,10 +61,120 @@ pub(in crate::pipeline::vectorize) fn plan_contour(
     raster: Option<&crate::pipeline::vectorize::refine::RasterTarget>,
     edge_softness: f64,
 ) -> PlanOutcome {
+    let Some(Detections {
+        resampled,
+        smoothed,
+        turns,
+        sigma,
+        rounding,
+        rounds,
+        mut splits,
+        line_sections,
+        extra,
+        ..
+    }) = detect_structure(
+        contour,
+        smoothing,
+        corner_deg,
+        corner_smear,
+        soft_source,
+        raster,
+        edge_softness,
+    )
+    else {
+        return PlanOutcome::TooSmall;
+    };
+    let n = smoothed.len();
+    // An extremum on a designed round marks the round as a corner split
+    // would, so it keeps the corner standoff against other extrema.
+    let in_round = |i: usize| {
+        rounds
+            .iter()
+            .any(|&(a, b)| (i + n - a) % n <= (b + n - a) % n)
+    };
+    for s in extra {
+        let clear = !splits.iter().any(|q| {
+            let d = (s.idx + n - q.idx) % n;
+            let d = d.min(n - d);
+            let standoff = match (s.kind, q.kind) {
+                (SplitKind::Inflection, _) => INFLECTION_STANDOFF
+                    .max((n as f64 * INFLECTION_STANDOFF_FRAC) as usize),
+                // An "extremum" next to a straight run is line edge
+                // noise; one next to a corner is real structure.
+                (_, SplitKind::Tangent) => SPLIT_SNAP_SAMPLES,
+                // Extremum vs extremum: scale the spacing with the ring.
+                (
+                    SplitKind::ExtremumX | SplitKind::ExtremumY,
+                    SplitKind::ExtremumX | SplitKind::ExtremumY,
+                ) if !in_round(s.idx) && !in_round(q.idx) => EXTREMUM_STANDOFF
+                    .max((n as f64 * EXTREMUM_SPACING_FRAC) as usize),
+                _ => EXTREMUM_STANDOFF,
+            };
+            d <= standoff
+        });
+        if clear {
+            splits.push(s);
+        }
+    }
+    splits.sort_by_key(|s| s.idx);
+    anchor_rounds(&mut splits, &rounds, &turns, n);
+
+    if std::env::var("IMG2BEZ_DEBUG_FIT").is_ok() {
+        let mean_turn = turns.iter().map(|t| t.abs()).sum::<f64>() / n as f64;
+        eprintln!(
+            "  fit: contour n={} splits={} ({} corners, {} runs) \
+             sigma={:.1} mean_turn={:.3}",
+            n,
+            splits.len(),
+            splits
+                .iter()
+                .filter(|s| s.kind == SplitKind::Corner)
+                .count(),
+            line_sections.len(),
+            sigma,
+            mean_turn,
+        );
+        for s in &splits {
+            eprintln!(
+                "    split[{}] = ({:.1}, {:.1}) {:?}",
+                s.idx, smoothed[s.idx].0, smoothed[s.idx].1, s.kind
+            );
+        }
+        for &(a, b) in &line_sections {
+            eprintln!("    line_section {}..{}", a, b);
+        }
+    }
+
+    if splits.is_empty() {
+        return PlanOutcome::NoSplits { smoothed };
+    }
+
+    PlanOutcome::Plan(ContourPlan {
+        smoothed,
+        boundary: resampled,
+        rounding,
+        splits,
+        line_sections,
+    })
+}
+
+/// Run the current structure detectors on one contour: resampling,
+/// adaptive smoothing, corners, brackets and rounds, straight runs, and
+/// the extrema and inflections inside the curved pieces. `None` when the
+/// contour has too few samples to plan.
+pub(in crate::pipeline::vectorize) fn detect_structure(
+    contour: &SubpixelContour,
+    smoothing: f64,
+    corner_deg: f64,
+    corner_smear: bool,
+    soft_source: bool,
+    raster: Option<&crate::pipeline::vectorize::refine::RasterTarget>,
+    edge_softness: f64,
+) -> Option<Detections> {
     let resampled = resample_closed(&contour.points, SAMPLE_SPACING);
     let n = resampled.len();
     if n < 12 {
-        return PlanOutcome::TooSmall;
+        return None;
     }
     // Stage 1: adaptive smoothing — escalate sigma until the boundary
     // reads as clean type geometry. Clamp: `smoothing` is a public field;
@@ -132,6 +266,7 @@ pub(in crate::pipeline::vectorize) fn plan_contour(
             kind: SplitKind::Corner,
         })
         .collect();
+    let brackets_out = brackets.clone();
     splits.extend(brackets);
     let mut line_sections: Vec<(usize, usize)> = Vec::new();
     for &(a, b) in &runs {
@@ -209,76 +344,19 @@ pub(in crate::pipeline::vectorize) fn plan_contour(
         })
     });
     let extra: Vec<Split> = extra.into_iter().map(|(s, _)| s).collect();
-    // An extremum on a designed round marks the round as a corner split
-    // would, so it keeps the corner standoff against other extrema.
-    let in_round = |i: usize| {
-        rounds
-            .iter()
-            .any(|&(a, b)| (i + n - a) % n <= (b + n - a) % n)
-    };
-    for s in extra {
-        let clear = !splits.iter().any(|q| {
-            let d = (s.idx + n - q.idx) % n;
-            let d = d.min(n - d);
-            let standoff = match (s.kind, q.kind) {
-                (SplitKind::Inflection, _) => INFLECTION_STANDOFF
-                    .max((n as f64 * INFLECTION_STANDOFF_FRAC) as usize),
-                // An "extremum" next to a straight run is line edge
-                // noise; one next to a corner is real structure.
-                (_, SplitKind::Tangent) => SPLIT_SNAP_SAMPLES,
-                // Extremum vs extremum: scale the spacing with the ring.
-                (
-                    SplitKind::ExtremumX | SplitKind::ExtremumY,
-                    SplitKind::ExtremumX | SplitKind::ExtremumY,
-                ) if !in_round(s.idx) && !in_round(q.idx) => EXTREMUM_STANDOFF
-                    .max((n as f64 * EXTREMUM_SPACING_FRAC) as usize),
-                _ => EXTREMUM_STANDOFF,
-            };
-            d <= standoff
-        });
-        if clear {
-            splits.push(s);
-        }
-    }
-    splits.sort_by_key(|s| s.idx);
-    anchor_rounds(&mut splits, &rounds, &turns, n);
-
-    if std::env::var("IMG2BEZ_DEBUG_FIT").is_ok() {
-        let mean_turn = turns.iter().map(|t| t.abs()).sum::<f64>() / n as f64;
-        eprintln!(
-            "  fit: contour n={} splits={} ({} corners, {} runs) \
-             sigma={:.1} mean_turn={:.3}",
-            n,
-            splits.len(),
-            splits
-                .iter()
-                .filter(|s| s.kind == SplitKind::Corner)
-                .count(),
-            line_sections.len(),
-            sigma,
-            mean_turn,
-        );
-        for s in &splits {
-            eprintln!(
-                "    split[{}] = ({:.1}, {:.1}) {:?}",
-                s.idx, smoothed[s.idx].0, smoothed[s.idx].1, s.kind
-            );
-        }
-        for &(a, b) in &line_sections {
-            eprintln!("    line_section {}..{}", a, b);
-        }
-    }
-
-    if splits.is_empty() {
-        return PlanOutcome::NoSplits { smoothed };
-    }
-
-    PlanOutcome::Plan(ContourPlan {
+    Some(Detections {
+        resampled,
         smoothed,
-        boundary: resampled,
+        turns,
+        sigma,
         rounding,
+        corners,
+        brackets: brackets_out,
+        rounds,
+        runs,
         splits,
         line_sections,
+        extra,
     })
 }
 
@@ -375,7 +453,7 @@ fn resample_closed(points: &[(f64, f64)], spacing: f64) -> Vec<(f64, f64)> {
 }
 
 /// Gaussian-smooth a closed polyline (sigma in samples, cyclic kernel).
-fn gaussian_smooth_closed(
+pub(in crate::pipeline::vectorize) fn gaussian_smooth_closed(
     points: &[(f64, f64)],
     sigma: f64,
 ) -> Vec<(f64, f64)> {
