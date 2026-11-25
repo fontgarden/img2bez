@@ -34,16 +34,20 @@ pub fn resolve_threshold(img: &GrayImage, config: &TraceOptions) -> u8 {
     }
 }
 
-/// The Otsu threshold level of an 8-bit grayscale image: the level that
-/// maximizes the between-class variance of the two pixel classes.
+/// The ink threshold of an 8-bit grayscale image: the level halfway
+/// between the ink level and the paper level.
 ///
-/// Every level in an empty gap of the histogram gives the same split, so
-/// the variance has a plateau there. A bilevel image (only 0 and 255) is
-/// one plateau from 0 to 254. The level returned is the middle of the
-/// plateau: the tracer's iso-level `level + 0.5` then sits halfway between
-/// the darkest and the lightest class, which puts the edge of a bilevel
-/// image on the pixel boundary. The first level of the plateau (0 for a
-/// bilevel image) would move every edge half a pixel into the ink.
+/// Otsu's split (the level that maximizes the between-class variance)
+/// separates the ink pixels from the paper pixels. The ink level and the
+/// paper level are the most frequent level in each class; edge pixels of
+/// anti-aliasing or blur do not move a mode. An anti-aliased or blurred
+/// step crosses the midpoint of its two levels at the true edge, so the
+/// tracer's iso-level `threshold + 0.5` is put there.
+///
+/// Otsu's level itself is not an edge level. In a gap of the histogram
+/// every level gives the same split, and the first one is returned: 0 for
+/// a bilevel image (only 0 and 255), which put every traced edge half a
+/// pixel inside the ink.
 ///
 /// Counts and sums are 64-bit, so an image of any size is safe.
 pub(crate) fn otsu_level(img: &GrayImage) -> u8 {
@@ -62,8 +66,7 @@ pub(crate) fn otsu_level(img: &GrayImage) -> u8 {
     let mut background_sum = 0f64;
     let mut background_weight = 0u64;
     let mut largest_variance = 0f64;
-    // First and last level of the plateau of the largest variance.
-    let (mut best_first, mut best_last) = (0usize, 0usize);
+    let mut split = None;
     for (level, &count) in histogram.iter().enumerate() {
         background_weight += count;
         if background_weight == 0 {
@@ -82,14 +85,20 @@ pub(crate) fn otsu_level(img: &GrayImage) -> u8 {
             * (background_mean - foreground_mean).powi(2);
         if variance > largest_variance {
             largest_variance = variance;
-            best_first = level;
-            best_last = level;
-        } else if count == 0 && best_last + 1 == level {
-            // An empty level leaves the split, and the variance, unchanged.
-            best_last = level;
+            split = Some(level);
         }
     }
-    ((best_first + best_last) / 2) as u8
+    // A single-level image has no split; nothing is ink.
+    let Some(split) = split else {
+        return 0;
+    };
+    let mode = |levels: std::ops::Range<usize>| {
+        levels.max_by_key(|&l| (histogram[l], std::cmp::Reverse(l))).unwrap()
+    };
+    let ink = mode(0..split + 1);
+    let paper = mode(split + 1..256);
+    // iso = (ink + paper) / 2 = threshold + 0.5.
+    ((ink + paper - 1) / 2) as u8
 }
 
 #[cfg(test)]
@@ -110,9 +119,23 @@ mod tests {
     }
 
     #[test]
-    fn anti_aliased_ramp_keeps_the_otsu_level() {
-        // Every level occupied: no plateau, the plain Otsu maximum.
-        let img = GrayImage::from_fn(256, 4, |x, _| Luma([x as u8]));
+    fn edge_pixels_do_not_move_the_threshold() {
+        // One fractional edge column of a single gray level: Otsu's split
+        // falls in a gap on one side of it, the edge level does not move.
+        for gray in [60u8, 125, 200] {
+            let img = GrayImage::from_fn(40, 40, |x, _| {
+                Luma([match x {
+                    0..20 => 0,
+                    20 => gray,
+                    _ => 255,
+                }])
+            });
+            assert_eq!(otsu_level(&img), 127, "edge level {gray}");
+        }
+        // Low contrast: ink 40, paper 215, a blurred ramp between them.
+        let img = GrayImage::from_fn(60, 20, |x, _| {
+            Luma([(40 + (x.saturating_sub(20) * 25).min(175)) as u8])
+        });
         assert_eq!(otsu_level(&img), 127);
     }
 }
