@@ -235,12 +235,84 @@ pub fn extract_iso_contours_fn(
                 (x, h as f64 - y_down)
             })
             .collect();
-        let contour = SubpixelContour { points };
+        let ink_left = ink_on_left(&loop_keys, &points, field);
+        let mut contour = SubpixelContour { points };
         if contour.signed_area2().abs() * 0.5 >= min_area_px {
+            canonicalize(&mut contour, ink_left);
             contours.push(contour);
         }
     }
     contours
+}
+
+/// True when the ink lies to the left of the travel direction of the
+/// loop `keys` (with `points` its y-up crossings). Decided at the
+/// crossing with the longest step to its successor: the two grid samples
+/// of that edge are one inside and one outside the ink.
+fn ink_on_left(
+    keys: &[EdgeKey],
+    points: &[(f64, f64)],
+    field: &dyn Fn(i32, i32) -> f64,
+) -> bool {
+    let n = keys.len();
+    let step = |i: usize| {
+        let (a, b) = (points[i], points[(i + 1) % n]);
+        (b.0 - a.0, b.1 - a.1)
+    };
+    let i = (0..n)
+        .max_by(|&a, &b| {
+            let (da, db) = (step(a), step(b));
+            da.0.hypot(da.1).total_cmp(&db.0.hypot(db.1))
+        })
+        .unwrap_or(0);
+    let (dx, dy) = step(i);
+    let key = keys[i];
+    let (ax, ay) = (key.x - 1, key.y - 1);
+    let (bx, by) = if key.horizontal {
+        (ax + 1, ay)
+    } else {
+        (ax, ay + 1)
+    };
+    // Vector from the outside sample to the inside sample, y-up.
+    let (ox, oy) = if field(ax, ay) > 0.0 {
+        ((ax - bx) as f64, -(ay - by) as f64)
+    } else {
+        ((bx - ax) as f64, -(by - ay) as f64)
+    };
+    dx * oy - dy * ox > 0.0
+}
+
+/// Put a loop into canonical form, so that its traced structure does not
+/// depend on how the grid scan met it: the ink on the left of the travel
+/// direction (outer loops counter-clockwise, holes clockwise in y-up
+/// coordinates), and the start at the point farthest from the loop's area
+/// centroid. Both rules commute with every isometry of the image, so a
+/// mirrored or rotated image yields the mirrored or rotated loop with the
+/// corresponding start point.
+fn canonicalize(contour: &mut SubpixelContour, ink_left: bool) {
+    if !ink_left {
+        contour.points.reverse();
+    }
+    let pts = &contour.points;
+    let n = pts.len();
+    let (mut a2, mut cx, mut cy) = (0.0, 0.0, 0.0);
+    for i in 0..n {
+        let (x0, y0) = pts[i];
+        let (x1, y1) = pts[(i + 1) % n];
+        let cross = x0 * y1 - x1 * y0;
+        a2 += cross;
+        cx += (x0 + x1) * cross;
+        cy += (y0 + y1) * cross;
+    }
+    if a2.abs() < 1e-12 {
+        return;
+    }
+    let (cx, cy) = (cx / (3.0 * a2), cy / (3.0 * a2));
+    let d2 = |p: (f64, f64)| (p.0 - cx).powi(2) + (p.1 - cy).powi(2);
+    let start = (0..n)
+        .max_by(|&a, &b| d2(pts[a]).total_cmp(&d2(pts[b])))
+        .unwrap_or(0);
+    contour.points.rotate_left(start);
 }
 
 #[cfg(test)]

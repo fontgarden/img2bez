@@ -7,12 +7,13 @@ use kurbo::{Point, Vec2};
 
 use crate::model::geom::line_seg;
 
+use super::reconstruct::distance_to_boundary;
 use super::{
-    CORNER_SLIVER_MAX_CHORD, CORNER_SLIVER_MAX_REACH, FittedContour,
-    HARMONIZE_MAX_SHIFT, MICRO_LINE_MAX_CHORD, MICRO_LINE_MAX_TURN,
-    SHORT_CUBIC_MAX_CHORD, SHORT_CUBIC_MAX_HANDLE,
-    SHORT_STRAIGHT_MAX_DEVIATION, SMOOTH_JOIN_MAX_DEG, STRAIGHT_MIN_CHORD,
+    ContourPlan, FittedContour, HARMONIZE_MAX_SHIFT, MICRO_LINE_MAX_CHORD,
+    MICRO_LINE_MAX_TURN, SAMPLE_SPACING, SHORT_CUBIC_MAX_CHORD,
+    SHORT_CUBIC_MAX_HANDLE, SHORT_STRAIGHT_MAX_DEVIATION, SMOOTH_JOIN_MAX_DEG,
     SplitKind, angle_between, dist_pt, line_intersection,
+    reduce_best_first,
 };
 
 // ── Stage 5a: post-fit cleanup ───────────────────────────────────────
@@ -20,22 +21,17 @@ use super::{
 /// Merge adjacent line segments whose shared non-corner joint barely
 /// deviates from the merged chord: a sub-pixel bump mid-flat can split
 /// one designed line into two.
-pub(super) fn merge_collinear_lines(
-    mut contour: FittedContour,
-) -> FittedContour {
-    loop {
-        let n = contour.segs.len();
-        if n < 3 {
-            return contour;
-        }
-        let mut merge_at: Option<usize> = None;
-        for i in 0..n {
+pub(super) fn merge_collinear_lines(contour: FittedContour) -> FittedContour {
+    reduce_best_first(
+        contour,
+        |contour, i| {
+            let n = contour.segs.len();
             let p = (i + n - 1) % n;
             if !contour.is_line[p]
                 || !contour.is_line[i]
                 || contour.joint_kind[i] == SplitKind::Corner
             {
-                continue;
+                return None;
             }
             let a = contour.segs[p][0];
             let joint = contour.segs[i][0];
@@ -43,39 +39,38 @@ pub(super) fn merge_collinear_lines(
             let chord = b - a;
             let len = chord.hypot();
             if len < 1e-9 {
-                continue;
+                return None;
             }
             let dev = (chord.cross(joint - a) / len).abs();
-            if dev <= SHORT_STRAIGHT_MAX_DEVIATION {
-                merge_at = Some(i);
-                break;
-            }
-        }
-        let Some(i) = merge_at else {
-            return contour;
-        };
-        let p = (i + contour.segs.len() - 1) % contour.segs.len();
-        let merged = line_seg(contour.segs[p][0], contour.segs[i][3]);
-        contour.segs[p] = merged;
-        contour.segs.remove(i);
-        contour.is_line.remove(i);
-        contour.joint_kind.remove(i);
-    }
+            (dev <= SHORT_STRAIGHT_MAX_DEVIATION).then_some((dev, ()))
+        },
+        |contour, i, ()| {
+            let p = (i + contour.segs.len() - 1) % contour.segs.len();
+            let merged = line_seg(contour.segs[p][0], contour.segs[i][3]);
+            contour.segs[p] = merged;
+            contour.segs.remove(i);
+            contour.is_line.remove(i);
+            contour.joint_kind.remove(i);
+        },
+    )
 }
 
-/// Replace a tiny curve squeezed between two lines with their sharp
-/// intersection: rasterization rounds sharp corners by a few pixels, and
-/// the source design has a corner there. A curve that passes through one
-/// of `rounds` (the midpoints of zones that corner detection read as
-/// designed rounds) stays a curve.
+/// Replace a curve between two lines with the intersection of the lines
+/// when the raster can have rounded that sharp corner into the curve: the
+/// test of the corner reconstruction (`reconstruct`). The intersection
+/// must be within `Rounding::corner_reach` of the turn of the two lines
+/// from the source boundary next to the curve; farther, the source has a
+/// drawn round there and the curve stays.
 pub(super) fn collapse_corner_slivers(
     contour: FittedContour,
-    rounds: &[Point],
+    plan: &ContourPlan,
 ) -> FittedContour {
     let n = contour.segs.len();
     if n < 3 {
         return contour;
     }
+    let boundary = &plan.boundary;
+    let zone = plan.rounding.smoothed_zone();
     let mut segs = Vec::with_capacity(n);
     let mut is_line = Vec::with_capacity(n);
     let mut joint_kind = Vec::with_capacity(n);
@@ -89,59 +84,33 @@ pub(super) fn collapse_corner_slivers(
         if contour.is_line[i] || !contour.is_line[p] || !contour.is_line[nx] {
             continue;
         }
-        let chord = (contour.segs[i][3] - contour.segs[i][0]).hypot();
-        if chord > CORNER_SLIVER_MAX_CHORD {
+        let (before, after) = (contour.segs[p], contour.segs[nx]);
+        let Some(d) =
+            line_intersection(before[0], before[3], after[3], after[0])
+        else {
             continue;
-        }
-        // The control polygon's bounding box holds the curve; a round's
-        // midpoint inside it (with one pixel of fit tolerance) means the
-        // curve draws that round.
+        };
+        let (arriving, leaving) = (before[3] - before[0], after[3] - after[0]);
+        let turn = arriving.cross(leaving).atan2(arriving.dot(leaving));
+        // The boundary samples next to the curve: those within the curve
+        // chord and the rounding zone of the sample nearest to its middle.
         let seg = &contour.segs[i];
-        let (lo, hi) = seg.iter().fold(
-            (
-                Point::new(f64::MAX, f64::MAX),
-                Point::new(f64::MIN, f64::MIN),
-            ),
-            |(lo, hi), p| {
-                (
-                    Point::new(lo.x.min(p.x), lo.y.min(p.y)),
-                    Point::new(hi.x.max(p.x), hi.y.max(p.y)),
-                )
-            },
-        );
-        let holds_round = rounds.iter().any(|r| {
-            r.x >= lo.x - 1.0
-                && r.x <= hi.x + 1.0
-                && r.y >= lo.y - 1.0
-                && r.y <= hi.y + 1.0
-        });
-        if holds_round {
+        let mid = ((seg[0].to_vec2()
+            + (seg[1].to_vec2() + seg[2].to_vec2()) * 3.0
+            + seg[3].to_vec2())
+            / 8.0)
+            .to_point();
+        let Some(center) = (0..boundary.len()).min_by(|&a, &b| {
+            let da = (Point::new(boundary[a].0, boundary[a].1) - mid).hypot2();
+            let db = (Point::new(boundary[b].0, boundary[b].1) - mid).hypot2();
+            da.total_cmp(&db)
+        }) else {
             continue;
-        }
-        // A line shorter than the free-standing minimum with no corner at
-        // either end was accepted only as a flat between drawn rounds
-        // (`runs::between_tight_rounds`); its rounds are not slivers.
-        let round_flat = |l: usize| {
-            let m = (l + 1) % n;
-            (contour.segs[l][3] - contour.segs[l][0]).hypot()
-                < STRAIGHT_MIN_CHORD
-                && contour.joint_kind[l] != SplitKind::Corner
-                && contour.joint_kind[m] != SplitKind::Corner
         };
-        if round_flat(p) || round_flat(nx) {
-            continue;
-        }
-        let d = match line_intersection(
-            contour.segs[p][0],
-            contour.segs[p][3],
-            contour.segs[nx][3],
-            contour.segs[nx][0],
-        ) {
-            Some(d) => d,
-            None => continue,
-        };
-        let mid = contour.segs[i][0].midpoint(contour.segs[i][3]);
-        if (d - mid).hypot() > CORNER_SLIVER_MAX_REACH {
+        let chord = (seg[3] - seg[0]).hypot();
+        let half = zone + (chord / SAMPLE_SPACING).ceil() as usize;
+        let gap = distance_to_boundary(boundary, center, half, d);
+        if gap > plan.rounding.corner_reach(turn) {
             continue;
         }
         skip[i] = true;
@@ -174,10 +143,12 @@ pub(super) fn collapse_corner_slivers(
             contour.joint_kind[i]
         });
     }
+    // The pass driver assigns the node records.
     FittedContour {
         segs,
         is_line,
         joint_kind,
+        node: Vec::new(),
     }
 }
 
@@ -185,55 +156,46 @@ pub(super) fn collapse_corner_slivers(
 /// tangent-continuous across it (a 1-2px stub on a gently flattening
 /// bowl), welding the curves at its midpoint. The turn gate preserves
 /// intentional flats at corners, which turn sharply across their flat.
-pub(super) fn collapse_micro_lines(
-    mut contour: FittedContour,
-) -> FittedContour {
+pub(super) fn collapse_micro_lines(contour: FittedContour) -> FittedContour {
     let max_turn = MICRO_LINE_MAX_TURN.to_radians();
-    loop {
-        let n = contour.segs.len();
-        if n < 3 {
-            return contour;
-        }
-        let mut collapse_at: Option<usize> = None;
-        for i in 0..n {
+    reduce_best_first(
+        contour,
+        |contour, i| {
+            let n = contour.segs.len();
             let p = (i + n - 1) % n;
             let nx = (i + 1) % n;
             // a line flanked by two curves
             if !contour.is_line[i] || contour.is_line[p] || contour.is_line[nx]
             {
-                continue;
+                return None;
             }
             if (contour.segs[i][3] - contour.segs[i][0]).hypot()
                 > MICRO_LINE_MAX_CHORD
             {
-                continue;
+                return None;
             }
             // turn between the flanking curves' tangents at the joint
             // (tin = prev curve's end tangent, tout = next curve's start)
             let tin = contour.segs[p][3] - contour.segs[p][2];
             let tout = contour.segs[nx][1] - contour.segs[nx][0];
             if tin.hypot() < 1e-9 || tout.hypot() < 1e-9 {
-                continue;
+                return None;
             }
             let turn = tin.cross(tout).atan2(tin.dot(tout)).abs();
-            if turn <= max_turn {
-                collapse_at = Some(i);
-                break;
-            }
-        }
-        let Some(i) = collapse_at else {
-            return contour;
-        };
-        let n = contour.segs.len();
-        let p = (i + n - 1) % n;
-        let nx = (i + 1) % n;
-        let weld = contour.segs[i][0].midpoint(contour.segs[i][3]);
-        contour.segs[p][3] = weld;
-        contour.segs[nx][0] = weld;
-        contour.segs.remove(i);
-        contour.is_line.remove(i);
-        contour.joint_kind.remove(i);
-    }
+            (turn <= max_turn).then_some((turn, ()))
+        },
+        |contour, i, ()| {
+            let n = contour.segs.len();
+            let p = (i + n - 1) % n;
+            let nx = (i + 1) % n;
+            let weld = contour.segs[i][0].midpoint(contour.segs[i][3]);
+            contour.segs[p][3] = weld;
+            contour.segs[nx][0] = weld;
+            contour.segs.remove(i);
+            contour.is_line.remove(i);
+            contour.joint_kind.remove(i);
+        },
+    )
 }
 
 /// Clamp handle lengths on very short cubics (crotch fillets, corner
@@ -276,13 +238,11 @@ const HANDLE_REACH_MAX: f64 = 0.9;
 /// traced boundary itself inflects inside one segment (an S-shaped bowl
 /// edge that ends at a corner), the tangent rays can still meet ahead of
 /// both nodes, close to one of them, and the clamp then collapses that
-/// handle and flattens the curve. With `source` (the boundary samples
-/// the contour was fitted to) and `tol` (the section-fit tolerance), the
-/// triangle clamp is skipped when it moves the segment off the source by
-/// more than `tol` while the unclamped segment stays within `tol`.
+/// handle and flattens the curve. This pass does not test for that case:
+/// the pass driver reverts the clamp of a segment that it moves off the
+/// source boundary (see `super::super::driver`).
 pub(in crate::pipeline::vectorize) fn cap_handle_reach(
     mut contour: FittedContour,
-    source: Option<(&[(f64, f64)], f64)>,
 ) -> FittedContour {
     for (i, seg) in contour.segs.iter_mut().enumerate() {
         if contour.is_line[i] {
@@ -306,20 +266,11 @@ pub(in crate::pipeline::vectorize) fn cap_handle_reach(
                 h2 * (1.0 / l2),
             )
         {
-            let mut clamped = *seg;
             if l1 > t {
-                clamped[1] = seg[0] + h1 * (t / l1);
+                seg[1] = seg[0] + h1 * (t / l1);
             }
             if l2 > s {
-                clamped[2] = seg[3] + h2 * (s / l2);
-            }
-            let keep_unclamped = clamped != *seg
-                && source.is_some_and(|(ring, tol)| {
-                    source_deviation(&clamped, ring) > tol
-                        && source_deviation(seg, ring) <= tol
-                });
-            if !keep_unclamped {
-                *seg = clamped;
+                seg[2] = seg[3] + h2 * (s / l2);
             }
         }
         // No crossing: signed reach of both handles along the chord.
@@ -333,37 +284,6 @@ pub(in crate::pipeline::vectorize) fn cap_handle_reach(
         }
     }
     contour
-}
-
-/// Maximum distance from interior points of a cubic to the nearest
-/// edge of a closed sample ring.
-fn source_deviation(seg: &[Point; 4], ring: &[(f64, f64)]) -> f64 {
-    let n = ring.len();
-    if n < 2 {
-        return 0.0;
-    }
-    let cubic = kurbo::CubicBez::new(seg[0], seg[1], seg[2], seg[3]);
-    let chord = (seg[3] - seg[0]).hypot();
-    let steps = ((chord / 2.0) as usize).clamp(8, 64);
-    let mut worst = 0.0f64;
-    for k in 1..steps {
-        let p = kurbo::ParamCurve::eval(&cubic, k as f64 / steps as f64);
-        let mut best = f64::INFINITY;
-        for j in 0..n {
-            let a = Point::new(ring[j].0, ring[j].1);
-            let (bx, by) = ring[(j + 1) % n];
-            let ab = Point::new(bx, by) - a;
-            let len2 = ab.hypot2();
-            let t = if len2 > 1e-18 {
-                ((p - a).dot(ab) / len2).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            best = best.min((p - (a + ab * t)).hypot2());
-        }
-        worst = worst.max(best.sqrt());
-    }
-    worst
 }
 
 // ── Stage 5b: G1 alignment and G2 harmonization ──────────────────────

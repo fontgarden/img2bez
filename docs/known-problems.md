@@ -5,14 +5,22 @@ outline, in rough priority order. Each item is measured, not speculative.
 
 ## Tracer geometry
 
-* **Corner vertices sit slightly inside the ink.** Across a 2,000-glyph
-  corpus comparison, traced corner points average +0.4 units into the ink
-  (median +0.24; a third are off by more than 1 unit), while smooth points
-  are unbiased. Anti-aliasing rounds every corner and the traced vertex
-  lands inside the true one; every downstream pass inherits the error
-  (it can tilt an adjacent line enough to defeat the refine passes).
-  Fix: derive each corner as the intersection of its two adjacent edge
-  fits instead of trusting the traced vertex.
+* **A corner without clear sections on both sides keeps the raster
+  rounding.** The tracer reconstructs each corner from its two adjacent
+  sections, outside the rounding zone of the corner (`fit::reconstruct`).
+  A serif tip or a short edge between two corners has no stretch outside
+  the zone. Its corners then take the boundary vertex, which is inside
+  the true corner by the raster rounding. In `tests/corner_accuracy.rs`
+  the mean corner error is 0.03 to 0.13 px for shapes of 300 px and
+  more. It is 0.21 px for a 150 px shape with a blur of 2 px, where an
+  acute tip stays 2.4 px short.
+* **A drawn round smaller than the edge softness becomes a sharp
+  corner.** The raster moves a right-angle corner by 0.8 times the edge
+  softness. A round that leaves the same gap is not different from that
+  corner in the image. On a crisp 1000 px render (softness 0.6 px) the
+  limit is a radius of about 2 px. On a scan with a softness of 4 px it
+  is about 9 px, so the soft corners of a rounded design (Fraunces with
+  the SOFT axis at 100) come out sharp there.
 * **Gentle optical bowing gets flattened.** A barely-curved edge (the
   nearly-flat outside of a B or D bowl) reads as a straight line at
   working resolutions when its chord stays near an axis, so the designed

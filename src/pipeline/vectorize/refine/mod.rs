@@ -94,6 +94,38 @@ impl RasterTarget {
         }
     }
 
+    /// Edge softness of the raster (px): the standard deviation of the
+    /// Gaussian whose blurred edge has the coverage slope that the ink
+    /// edges of this image have. A Gaussian of deviation `s` spreads an
+    /// edge with the slope `1 / (s sqrt(2 pi))` at its middle, so the
+    /// softness is `1 / (slope sqrt(2 pi))`. The slope is the median,
+    /// over the points of `contours`, of the coverage difference across
+    /// one pixel at the point. Anti-aliasing, blur, resampling and the
+    /// bilinear reading of the pixels all count; 0 without contours.
+    pub(crate) fn edge_softness(
+        &self,
+        contours: &[super::subpixel::SubpixelContour],
+    ) -> f64 {
+        let mut slopes: Vec<f64> = contours
+            .iter()
+            .flat_map(|c| c.points.iter())
+            .map(|&(x, y)| {
+                let dx = self.coverage(x + 0.5, y) - self.coverage(x - 0.5, y);
+                let dy = self.coverage(x, y + 0.5) - self.coverage(x, y - 0.5);
+                dx.hypot(dy)
+            })
+            .collect();
+        if slopes.is_empty() {
+            return 0.0;
+        }
+        let mid = slopes.len() / 2;
+        let (_, slope, _) = slopes.select_nth_unstable_by(mid, f64::total_cmp);
+        if *slope <= 1e-9 {
+            return 0.0;
+        }
+        1.0 / (*slope * std::f64::consts::TAU.sqrt())
+    }
+
     /// Bilinear coverage at a y-up point (pixel centers at integer + 0.5).
     pub(super) fn coverage(&self, x: f64, y_up: f64) -> f64 {
         let u = x - 0.5;
@@ -133,7 +165,9 @@ struct BandPt {
 pub(super) fn refine_contour(
     mut contour: FittedContour,
     rt: &RasterTarget,
+    driver: &mut super::driver::PassDriver,
 ) -> FittedContour {
+    use super::driver::Acceptance;
     if contour.segs.len() < 2 {
         return contour;
     }
@@ -150,18 +184,36 @@ pub(super) fn refine_contour(
 
     // Pass 1: rebuild junction valleys as tiny axis-aligned flats where
     // the raster prefers them.
-    contour = junction_flats(contour, rt, ink_left, debug);
+    contour =
+        driver.fitted("junction_flats", Acceptance::PerSegment, contour, |c| {
+            junction_flats(c, rt, ink_left, debug)
+        });
 
     // Pass 2: re-express inflection-bridging straight runs as one smooth
     // inflection point flanked by two curves.
-    contour = smooth_inflection_lines(contour, rt, ink_left, debug);
+    contour = driver.fitted(
+        "smooth_inflection_lines",
+        Acceptance::PerSegment,
+        contour,
+        |c| smooth_inflection_lines(c, rt, ink_left, debug),
+    );
 
     // Pass 3: collapse a vestigial micro-line at a sharp line-line corner
     // into the single true vertex.
-    contour = collapse_corner_micro_lines(contour, rt, ink_left, debug);
+    contour = driver.fitted(
+        "collapse_corner_micro_lines",
+        Acceptance::PerSegment,
+        contour,
+        |c| collapse_corner_micro_lines(c, rt, ink_left, debug),
+    );
 
     // Pass 4: weld a convex tip's doubled corners into one apex vertex.
-    contour = weld_convex_tips(contour, rt, ink_left, debug);
+    contour = driver.fitted(
+        "weld_convex_tips",
+        Acceptance::PerSegment,
+        contour,
+        |c| weld_convex_tips(c, rt, ink_left, debug),
+    );
 
     // Approximate "touched" as every Corner joint: rescue-worthy walls
     // end at hard corners; organic misfits (which rescue must not touch)
@@ -173,23 +225,40 @@ pub(super) fn refine_contour(
     }
 
     // Pass 5: merge fitter-created joints where one cubic suffices.
-    contour = merge_pass(contour, rt, ink_left, debug);
+    contour =
+        driver.fitted("merge_pass", Acceptance::PerSegment, contour, |c| {
+            merge_pass(c, rt, ink_left, debug)
+        });
 
     // Pass 6: polish handle lengths of every remaining cubic.
-    contour = polish_pass(contour, rt, ink_left, &touched, debug);
+    contour =
+        driver.fitted("polish_pass", Acceptance::PerSegment, contour, |c| {
+            polish_pass(c, rt, ink_left, &touched, debug)
+        });
 
     // Pass 7: re-even lopsided handles against the raster.
-    contour = rebalance_pass(contour, rt, ink_left, debug);
+    contour =
+        driver.fitted("rebalance_pass", Acceptance::PerSegment, contour, |c| {
+            rebalance_pass(c, rt, ink_left, debug)
+        });
 
     // Pass 8: slide a line↔curve boundary back out of a line that
     // swallowed the curve's tail. After the handle passes: the tell (a
     // degenerate joint-side handle) only manifests once polish has run,
     // and the slide re-optimizes the curve itself.
-    contour = slide_pass(contour, rt, ink_left, debug);
+    contour =
+        driver.fitted("slide_pass", Acceptance::PerSegment, contour, |c| {
+            slide_pass(c, rt, ink_left, debug)
+        });
 
     // Pass 9: verify coverage; sustained buried/floating drift triggers a
     // re-fit with angular freedom on corner-anchored handle ends.
-    contour = verify_coverage(contour, rt, ink_left, debug);
+    contour = driver.fitted(
+        "verify_coverage",
+        Acceptance::PerSegment,
+        contour,
+        |c| verify_coverage(c, rt, ink_left, debug),
+    );
 
     contour
 }
@@ -780,6 +849,9 @@ mod tests {
             segs: (0..n).map(|j| line_seg(pts[j], pts[(j + 1) % n])).collect(),
             is_line: vec![true; n],
             joint_kind: vec![SplitKind::Corner; n],
+            node: crate::pipeline::vectorize::nodes::selected_nodes(
+                &vec![SplitKind::Corner; n],
+            ),
         }
     }
 

@@ -9,21 +9,31 @@
 
 use kurbo::{BezPath, PathEl, Point, Vec2};
 
+use super::driver::{Acceptance, PassDriver};
+use super::nodes::{ContourTags, Node};
 use super::subpixel::SubpixelContour;
 
 mod corners;
 mod fallback;
 mod finish;
 mod plan;
+mod reconstruct;
 mod runs;
 mod sections;
 
 pub(super) use finish::{
     cap_handle_reach, harmonize, smooth_joins, tame_short_cubic_handles,
 };
-pub(super) use plan::{plan_contour, vertex_turns};
+pub(super) use plan::{
+    Detections, detect_structure, gaussian_smooth_closed, plan_contour,
+    vertex_turns,
+};
+pub(super) use reconstruct::{
+    CornerFit, GAUSSIAN_SUPPORT_SIGMAS, Rounding, reconstruct_corners,
+};
 pub(super) use sections::{
-    constrained_cubic_fit, constrained_end_tangent, fit_split_at_inflection,
+    constrained_cubic_fit, fit_split_at_inflection, plan_corner_fits,
+    section_fit_input,
 };
 
 use fallback::fit_open_samples;
@@ -37,7 +47,7 @@ use sections::fit_sections;
 // Resampling and smoothing.
 
 /// Arc-length spacing of resampled boundary points.
-const SAMPLE_SPACING: f64 = 1.0;
+pub(in crate::pipeline::vectorize) const SAMPLE_SPACING: f64 = 1.0;
 
 /// Gaussian smoothing sigma (samples) applied before feature detection.
 const SMOOTH_SIGMA: f64 = 1.2;
@@ -171,19 +181,7 @@ const HARMONIZE_MAX_SHIFT: f64 = 2.0;
 /// wherever the shape allows.
 const FREE_DIR_AXIS_SNAP_DEG: f64 = 15.0;
 
-/// Tighter snap band for corner tangents: the rounding zone biases
-/// shallow diagonals toward the axis (axis corners read 3-11 degrees off,
-/// designed diagonals ~13); in the band up to FREE_DIR_AXIS_SNAP_DEG the
-/// bias-free direction beyond the rounding zone decides.
-const CORNER_AXIS_SNAP_DEG: f64 = 12.0;
-
 // Post-fit cleanup.
-
-/// A curve between two lines shorter than this chord (px) is a
-/// rasterization-rounded corner; reconstruct the sharp corner if the
-/// line intersection is within the reach (guards curved joins).
-const CORNER_SLIVER_MAX_CHORD: f64 = 32.0;
-const CORNER_SLIVER_MAX_REACH: f64 = 15.0;
 
 /// Cubics with chords up to this length (px) get their handle lengths
 /// clamped to SHORT_CUBIC_MAX_HANDLE of the chord.
@@ -210,7 +208,7 @@ const MICRO_LINE_MAX_TURN: f64 = 25.0;
 // ── Structure types ──────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum SplitKind {
+pub(in crate::pipeline::vectorize) enum SplitKind {
     Corner,
     /// Straight-run endpoint: tangent constrained to the line direction.
     Tangent,
@@ -225,12 +223,13 @@ pub(super) enum SplitKind {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub(super) struct Split {
-    pub(super) idx: usize,
-    pub(super) kind: SplitKind,
+pub(in crate::pipeline::vectorize) struct Split {
+    pub(in crate::pipeline::vectorize) idx: usize,
+    pub(in crate::pipeline::vectorize) kind: SplitKind,
 }
 
 /// One contour's worth of fitted segments plus per-joint metadata.
+#[derive(Clone)]
 pub(super) struct FittedContour {
     /// Cubic segments; lines are degenerate cubics with handles at 1/3
     /// and 2/3 of the chord, and `is_line[i]` remembers which is which.
@@ -238,10 +237,14 @@ pub(super) struct FittedContour {
     pub(super) is_line: Vec<bool>,
     /// Kind of the joint at the START of segment i (= end of segment i-1).
     pub(super) joint_kind: Vec<SplitKind>,
+    /// Identity of the joint at the start of segment i (see
+    /// `super::nodes`). Passes do not maintain it: the pass driver sets
+    /// it after every pass. Empty for a contour without a plan.
+    pub(super) node: Vec<Node>,
 }
 
-/// Trace one sub-pixel contour into a type-quality BezPath (px space).
-/// `raster` enables the optional raster-loss refinement; `None` skips it.
+/// [`trace_contour_driven`] with a driver that has no source boundary.
+#[cfg(test)]
 pub fn trace_contour(
     contour: &SubpixelContour,
     accuracy: f64,
@@ -251,6 +254,38 @@ pub fn trace_contour(
     soft_source: bool,
     raster: Option<&super::refine::RasterTarget>,
 ) -> BezPath {
+    trace_contour_driven(
+        contour,
+        accuracy,
+        smoothing,
+        corner_deg,
+        corner_smear,
+        soft_source,
+        raster,
+        raster
+            .map_or(0.0, |rt| rt.edge_softness(std::slice::from_ref(contour))),
+        &mut PassDriver::unsourced(),
+    )
+}
+
+/// Trace one sub-pixel contour into a type-quality BezPath (px space).
+/// `raster` enables the optional raster-loss refinement; `None` skips it.
+/// `edge_softness` is the measured edge softness of the source raster (px,
+/// see `reconstruct`); 0 for a boundary that is exact.
+/// Every pass after section fitting runs through `driver` (see
+/// `super::driver`).
+#[allow(clippy::too_many_arguments)] // the trace options plus the driver
+pub(super) fn trace_contour_driven(
+    contour: &SubpixelContour,
+    accuracy: f64,
+    smoothing: f64,
+    corner_deg: f64,
+    corner_smear: bool,
+    soft_source: bool,
+    raster: Option<&super::refine::RasterTarget>,
+    edge_softness: f64,
+    driver: &mut PassDriver,
+) -> BezPath {
     let plan = match plan_contour(
         contour,
         smoothing,
@@ -258,48 +293,73 @@ pub fn trace_contour(
         corner_smear,
         soft_source,
         raster,
+        edge_softness,
     ) {
-        PlanOutcome::TooSmall => return polyline_path(&contour.points),
+        PlanOutcome::TooSmall => {
+            let path = polyline_path(&contour.points);
+            driver.enter_path("polyline", &path);
+            return path;
+        }
         PlanOutcome::NoSplits { smoothed } => {
             // Degenerate: fit the whole closed loop.
-            return fit_samples_closed(&smoothed, accuracy);
+            let path = fit_samples_closed(&smoothed, accuracy);
+            driver.target(&smoothed, &[]);
+            driver.enter_path("fit_closed", &path);
+            return path;
         }
         PlanOutcome::Plan(plan) => plan,
     };
-    let n = plan.smoothed.len();
+    driver.target(&plan.smoothed, &plan.splits);
 
     // Raster refinement runs after G1 alignment (handle directions final)
     // but before G2 harmonization (style keeps the last word).
-    let fitted = fit_sections(
-        &plan.smoothed,
-        &plan.splits,
-        &plan.line_sections,
-        n,
-        accuracy,
+    let fitted = fit_sections(&plan, accuracy);
+    driver.enter("fit_sections", &fitted);
+    let fitted = driver.fitted(
+        "merge_collinear_lines",
+        Acceptance::PerSegment,
+        fitted,
+        merge_collinear_lines,
     );
-    let fitted = merge_collinear_lines(fitted);
-    let round_points: Vec<Point> = plan
-        .rounds
-        .iter()
-        .map(|&(a, b)| {
-            let (x, y) = plan.smoothed[(a + ((b + n - a) % n) / 2) % n];
-            Point::new(x, y)
-        })
-        .collect();
-    let fitted = collapse_corner_slivers(fitted, &round_points);
-    let fitted = collapse_micro_lines(fitted);
-    let fitted = tame_short_cubic_handles(fitted);
-    let fitted = smooth_joins(fitted);
+    let fitted = driver.fitted(
+        "collapse_corner_slivers",
+        Acceptance::PerSegment,
+        fitted,
+        |c| collapse_corner_slivers(c, &plan),
+    );
+    let fitted = driver.fitted(
+        "collapse_micro_lines",
+        Acceptance::PerSegment,
+        fitted,
+        collapse_micro_lines,
+    );
+    let fitted = driver.fitted(
+        "tame_short_cubic_handles",
+        Acceptance::PerSegment,
+        fitted,
+        tame_short_cubic_handles,
+    );
+    let fitted = driver.fitted(
+        "smooth_joins",
+        Acceptance::PerJoint,
+        fitted,
+        smooth_joins,
+    );
     let fitted = match raster {
-        Some(rt) => super::refine::refine_contour(fitted, rt),
+        Some(rt) => super::refine::refine_contour(fitted, rt, driver),
         None => fitted,
     };
-    let fitted = harmonize(fitted);
-    let fitted = cap_handle_reach(
+    let fitted =
+        driver.fitted("harmonize", Acceptance::PerJoint, fitted, harmonize);
+    let fitted = driver.fitted(
+        "cap_handle_reach",
+        Acceptance::PerSegment,
         fitted,
-        Some((&plan.smoothed, accuracy * CONSTRAINED_FIT_TOLERANCE_FACTOR)),
+        cap_handle_reach,
     );
-    contour_to_bezpath(&fitted)
+    let (path, tags) = contour_to_bezpath(&fitted);
+    driver.leave(tags);
+    path
 }
 
 /// The structure plan for one contour — every structural decision the
@@ -307,10 +367,13 @@ pub fn trace_contour(
 /// structure once across a master set.
 pub(super) struct ContourPlan {
     pub(super) smoothed: Vec<(f64, f64)>,
+    /// The resampled boundary before smoothing; sample `i` is the source
+    /// of `smoothed[i]`.
+    pub(super) boundary: Vec<(f64, f64)>,
+    /// The filters that round the corners of `smoothed` and `boundary`.
+    pub(super) rounding: Rounding,
     pub(super) splits: Vec<Split>,
     pub(super) line_sections: Vec<(usize, usize)>,
-    /// Designed rounds that got no corner split, as sample ranges.
-    pub(super) rounds: Vec<(usize, usize)>,
 }
 
 pub(super) enum PlanOutcome {
@@ -325,11 +388,24 @@ pub(super) enum PlanOutcome {
 
 // ── Assembly ─────────────────────────────────────────────────────────
 
-/// Emit the fitted segments as a closed BezPath (lines as LineTo).
-pub(super) fn contour_to_bezpath(contour: &FittedContour) -> BezPath {
+/// Emit the fitted segments as a closed BezPath (lines as LineTo), with
+/// the tags of every segment. A contour whose node records do not match
+/// its segments has unplanned tags.
+pub(super) fn contour_to_bezpath(
+    contour: &FittedContour,
+) -> (BezPath, ContourTags) {
+    let tags = if contour.node.len() == contour.segs.len() {
+        ContourTags {
+            joint_kind: contour.joint_kind.iter().map(|&k| k.into()).collect(),
+            is_line: contour.is_line.clone(),
+            node: contour.node.clone(),
+        }
+    } else {
+        ContourTags::unplanned(contour.is_line.clone())
+    };
     let mut path = BezPath::new();
     if contour.segs.is_empty() {
-        return path;
+        return (path, tags);
     }
     path.move_to(contour.segs[0][0]);
     for (i, seg) in contour.segs.iter().enumerate() {
@@ -340,7 +416,7 @@ pub(super) fn contour_to_bezpath(contour: &FittedContour) -> BezPath {
         }
     }
     path.push(PathEl::ClosePath);
-    path
+    (path, tags)
 }
 
 /// Fit a whole closed loop with no structural splits.
@@ -352,9 +428,32 @@ fn fit_samples_closed(smoothed: &[(f64, f64)], accuracy: f64) -> BezPath {
     let c = FittedContour {
         joint_kind: vec![SplitKind::FitterJoint; segs.len()],
         is_line: vec![false; segs.len()],
+        node: Vec::new(),
         segs,
     };
-    contour_to_bezpath(&c)
+    contour_to_bezpath(&c).0
+}
+
+// ── Order-free decisions (see `crate::pipeline::order`) ──────────────
+
+pub(super) use crate::pipeline::order::{
+    cmp_by_strength, cyclic_clusters, point_center as sample_center,
+};
+
+/// [`crate::pipeline::order::reduce_best_first`] over the joints of a
+/// fitted contour (joint `i` starts segment `i`).
+pub(in crate::pipeline::vectorize) fn reduce_best_first<T>(
+    contour: FittedContour,
+    evaluate: impl FnMut(&FittedContour, usize) -> Option<(f64, T)>,
+    apply: impl FnMut(&mut FittedContour, usize, T),
+) -> FittedContour {
+    crate::pipeline::order::reduce_best_first(
+        contour,
+        3,
+        |c: &FittedContour| c.segs.iter().map(|s| (s[0].x, s[0].y)).collect(),
+        evaluate,
+        apply,
+    )
 }
 
 // ── Small helpers ────────────────────────────────────────────────────
@@ -444,10 +543,23 @@ mod tests {
             Point::new(484.0, 262.0),
             Point::new(602.0, 321.0),
         ];
+        // The contour closes well below the chord, as a bowl counter does.
+        let (b1, b2) = (Point::new(602.0, 0.0), Point::new(153.0, 0.0));
         let contour = || FittedContour {
-            segs: vec![seg, crate::model::geom::line_seg(seg[3], seg[0])],
-            is_line: vec![false, true],
-            joint_kind: vec![SplitKind::ExtremumX, SplitKind::Corner],
+            segs: vec![
+                seg,
+                crate::model::geom::line_seg(seg[3], b1),
+                crate::model::geom::line_seg(b1, b2),
+                crate::model::geom::line_seg(b2, seg[0]),
+            ],
+            is_line: vec![false, true, true, true],
+            joint_kind: vec![
+                SplitKind::ExtremumX,
+                SplitKind::Corner,
+                SplitKind::Corner,
+                SplitKind::Corner,
+            ],
+            node: Vec::new(),
         };
         let cubic = CubicBez::new(seg[0], seg[1], seg[2], seg[3]);
         let mut ring: Vec<(f64, f64)> = (0..=200)
@@ -456,11 +568,18 @@ mod tests {
                 (p.x, p.y)
             })
             .collect();
-        // Close the ring well below the chord, as a bowl counter does.
-        ring.extend([(602.0, 0.0), (153.0, 0.0)]);
-        let kept = cap_handle_reach(contour(), Some((&ring, 1.8)));
+        ring.extend([(b1.x, b1.y), (b2.x, b2.y)]);
+        // Through the driver, with the ring as the source boundary, the
+        // clamp is reverted: it moves the curve off the source.
+        let mut driver = PassDriver::new(&ring, 1.0, 1.0, false);
+        let kept = driver.fitted(
+            "cap_handle_reach",
+            Acceptance::PerSegment,
+            contour(),
+            cap_handle_reach,
+        );
         assert_eq!(kept.segs[0], seg, "source-confirmed handle must stay");
-        let capped = cap_handle_reach(contour(), None);
+        let capped = cap_handle_reach(contour());
         assert!((capped.segs[0][1] - seg[0]).hypot() < 10.0);
     }
 
@@ -613,5 +732,45 @@ mod tests {
             "reference quadrant should fit one cubic, got {}",
             segs.len()
         );
+    }
+
+    #[test]
+    fn polygon_corners_are_exact() {
+        // A triangle with a right angle, a 30 degree and a 60 degree
+        // corner, one boundary point per pixel. The smoothing rounds every
+        // corner of the fit target; the reconstruction puts the corners
+        // back on the vertices.
+        let vertices = [
+            Point::new(50.0, 50.0),
+            Point::new(450.0, 50.0),
+            Point::new(50.0, 50.0 + 400.0 * 30f64.to_radians().tan()),
+        ];
+        let mut points = Vec::new();
+        for k in 0..3 {
+            let (a, b) = (vertices[k], vertices[(k + 1) % 3]);
+            let steps = (b - a).hypot().round() as usize;
+            for i in 0..steps {
+                let p = a.lerp(b, i as f64 / steps as f64);
+                points.push((p.x, p.y));
+            }
+        }
+        let contour = SubpixelContour { points };
+        let path = trace_contour(&contour, 0.5, 1.0, 12.0, false, false, None);
+        let on_curve: Vec<Point> = path
+            .elements()
+            .iter()
+            .filter_map(|el| match *el {
+                PathEl::MoveTo(p) | PathEl::LineTo(p) => Some(p),
+                PathEl::CurveTo(_, _, p) => Some(p),
+                _ => None,
+            })
+            .collect();
+        for v in vertices {
+            let d = on_curve
+                .iter()
+                .map(|p| (*p - v).hypot())
+                .fold(f64::INFINITY, f64::min);
+            assert!(d < 0.02, "corner {v:?} is {d:.3} px from the outline");
+        }
     }
 }

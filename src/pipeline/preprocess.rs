@@ -46,10 +46,10 @@ pub(crate) fn preprocess_luma(
     // Nearest-neighbor upscaled sources quantize the anti-aliasing into
     // uniform blocks; recover the true resolution before tracing.
     let mut raw = raw;
-    while let Some(downscaled) = downscale_if_blocked(&raw) {
+    while let Some((downscaled, k)) = downscale_if_blocked(&raw) {
         if config.verbose {
             eprintln!(
-                "  Detect      uniform 2x2 blocks; downscaling to {}x{}",
+                "  Detect      uniform {k}x{k} blocks; downscaling to {}x{}",
                 downscaled.width(),
                 downscaled.height()
             );
@@ -70,6 +70,10 @@ pub(crate) fn preprocess_luma(
         raw = upscaled;
         upscaled_lowres = true;
     }
+    // The ink and paper levels are properties of the source: measure the
+    // threshold before the pre-blur, which lifts the core of a stroke
+    // thinner than the blur and would move the ink level with it.
+    let threshold = bitmap::resolve_threshold(&raw, config);
     // Pre-blur clears soft-scan edge texture before contour extraction.
     // Explicit `pre_blur` wins; otherwise Photo profile (forced or, with
     // `auto_pre_blur`, classified soft) gets a resolution-scaled blur.
@@ -98,7 +102,6 @@ pub(crate) fn preprocess_luma(
         }
         raw = image::imageops::blur(&raw, pre_blur as f32);
     }
-    let threshold = bitmap::resolve_threshold(&raw, config);
     (raw, threshold, (upscaled_lowres, pre_blur > 0.0))
 }
 
@@ -112,47 +115,82 @@ fn photo_pre_blur_sigma(extent_px: u32) -> f64 {
     (extent_px as f64 * BLUR_FRACTION).clamp(BLUR_MIN, BLUR_MAX)
 }
 
-/// If the image is composed of uniform 2x2 pixel blocks (a nearest-
-/// neighbor 2x upscale), return the half-resolution original.
-fn downscale_if_blocked(img: &image::GrayImage) -> Option<image::GrayImage> {
+/// The block size of a nearest-neighbor upscale, or `None` for an image at
+/// its native resolution.
+///
+/// A *transition* is a pixel boundary where two neighbors differ: column
+/// `x` holds one when some row has `img[x - 1] != img[x]`, and row `y`
+/// likewise. A nearest-neighbor upscale by `k` (from the canvas origin)
+/// puts every transition on a multiple of `k`, so the candidate block size
+/// is the greatest common divisor of all transition positions and of the
+/// canvas size. This is exact: one pixel that breaks a block gives 1.
+///
+/// A common divisor alone is not evidence. A bilevel render of a glyph
+/// made only of axis-aligned straight edges (I, l, H, E at 1000 px per em)
+/// has a few edge positions, and design grids often make them share a
+/// divisor. Its distinct transition positions are separated by stem and
+/// counter widths. An upscaled image keeps the pixel-scale structure of
+/// its source (anti-aliasing ramps, stair steps on curves and diagonals),
+/// so its distinct positions are mostly exactly one block apart. The
+/// block size is accepted when more than half of the gaps between
+/// consecutive distinct positions equal it.
+fn nn_block_size(img: &image::GrayImage) -> Option<u32> {
     let (w, h) = img.dimensions();
-    if w < 64 || h < 64 || w % 2 != 0 || h % 2 != 0 {
+    if w < 2 || h < 2 {
         return None;
     }
-    let block = |bx: u32, by: u32| img.get_pixel(bx * 2, by * 2).0[0] as i32;
-    let mut mixed = 0u64;
-    let mut edges = 0u64;
-    let total = (w / 2) as u64 * (h / 2) as u64;
-    for by in 0..h / 2 {
-        for bx in 0..w / 2 {
-            let p = |dx: u32, dy: u32| {
-                img.get_pixel(bx * 2 + dx, by * 2 + dy).0[0] as i32
-            };
-            let v = [p(0, 0), p(1, 0), p(0, 1), p(1, 1)];
-            let min = *v.iter().min().unwrap();
-            let max = *v.iter().max().unwrap();
-            if max - min > 2 {
-                mixed += 1;
+    let mut columns = vec![false; w as usize];
+    let mut rows = vec![false; h as usize];
+    for y in 0..h {
+        for x in 0..w {
+            let v = img.get_pixel(x, y).0[0];
+            if x > 0 && img.get_pixel(x - 1, y).0[0] != v {
+                columns[x as usize] = true;
             }
-            // A block on an ink edge differs from the next block.
-            let differs = |nx: u32, ny: u32| {
-                nx < w / 2 && ny < h / 2 && (block(nx, ny) - v[0]).abs() > 2
-            };
-            if differs(bx + 1, by) || differs(bx, by + 1) {
-                edges += 1;
+            if y > 0 && img.get_pixel(x, y - 1).0[0] != v {
+                rows[y as usize] = true;
             }
         }
     }
-    // A genuine nearest-neighbor upscale has (almost) EVERY block uniform,
-    // including the blocks on ink edges. Counting against the edge blocks
-    // too keeps a small anti-aliased glyph on a large canvas, where the
-    // uniform background outnumbers everything, at full resolution.
-    if mixed > total / 2000 || mixed * 20 > edges {
+    let positions = |marks: &[bool]| -> Vec<u32> {
+        marks
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &m)| m.then_some(i as u32))
+            .collect()
+    };
+    let (xs, ys) = (positions(&columns), positions(&rows));
+    let k = xs.iter().chain(&ys).fold(gcd(w, h), |g, &p| gcd(g, p));
+    if k < 2 {
         return None;
     }
-    Some(image::GrayImage::from_fn(w / 2, h / 2, |x, y| {
-        *img.get_pixel(x * 2, y * 2)
-    }))
+    let (mut block_steps, mut gaps) = (0usize, 0usize);
+    for p in [&xs, &ys] {
+        for pair in p.windows(2) {
+            gaps += 1;
+            if pair[1] - pair[0] == k {
+                block_steps += 1;
+            }
+        }
+    }
+    (2 * block_steps > gaps).then_some(k)
+}
+
+fn gcd(a: u32, b: u32) -> u32 {
+    if b == 0 { a } else { gcd(b, a % b) }
+}
+
+/// If the image is a nearest-neighbor upscale (see [`nn_block_size`]),
+/// return the original: one pixel from each block.
+fn downscale_if_blocked(
+    img: &image::GrayImage,
+) -> Option<(image::GrayImage, u32)> {
+    let k = nn_block_size(img)?;
+    let (w, h) = img.dimensions();
+    let down = image::GrayImage::from_fn(w / k, h / k, |x, y| {
+        *img.get_pixel(x * k, y * k)
+    });
+    Some((down, k))
 }
 
 /// Glyph extent (px) below which a source counts as low-resolution; sits
@@ -232,8 +270,13 @@ fn trace_subpixel_pipeline(
 ) -> Result<Outline, TraceError> {
     let dims = raw.dimensions();
     log_load(dims, "sub-pixel iso", config);
-    let curves = vectorize::trace_subpixel(&raw, threshold, config);
-    finish_trace(curves, dims, config, t_start)
+    let (curves, drivers) = vectorize::trace_subpixel_driven(
+        &raw,
+        threshold,
+        config,
+        vectorize::oracle::enabled(),
+    );
+    finish_trace(curves, dims, config, t_start, drivers)
 }
 
 fn log_load(dims: (u32, u32), pipeline: &str, config: &TraceOptions) {
@@ -249,11 +292,15 @@ fn log_load(dims: (u32, u32), pipeline: &str, config: &TraceOptions) {
     }
 }
 
+/// Run the cleanup passes on the fitted `curves` and build the outline.
+/// `drivers` holds the pass driver of every curve (same order), from
+/// [`vectorize::fit_contours`]; the cleanup passes run through them.
 pub(crate) fn finish_trace(
     curves: Vec<BezPath>,
     dims: (u32, u32),
     config: &TraceOptions,
     t_start: Option<Instant>,
+    mut drivers: Option<Vec<vectorize::driver::PassDriver>>,
 ) -> Result<Outline, TraceError> {
     let h = dims.1;
     let scale = config.em_height / h as f64;
@@ -278,8 +325,20 @@ pub(crate) fn finish_trace(
         }
         curves.clone()
     } else {
-        cleanup::process(&curves, config)
+        cleanup::process(&curves, config, drivers.as_deref_mut())
     };
+    if let Some(drivers) = &drivers {
+        vectorize::driver::emit_guard(drivers);
+        vectorize::driver::emit_structure(drivers);
+    }
+    let ledgers: Vec<vectorize::oracle::ContourLedger> = drivers
+        .into_iter()
+        .flatten()
+        .filter_map(vectorize::driver::PassDriver::into_ledger)
+        .collect();
+    if !ledgers.is_empty() {
+        vectorize::oracle::emit(&ledgers);
+    }
 
     let mut steps: Vec<&str> = Vec::new();
     if config.fix_direction {
@@ -356,4 +415,91 @@ fn count_points(paths: &[BezPath]) -> (usize, usize) {
         }
     }
     (on, off)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::{GrayImage, Luma};
+
+    /// Bilevel H on a design grid: every edge on a multiple of 10 px, the
+    /// canvas a multiple of 10 too. The edge positions share the divisor
+    /// 10 without the image being an upscale.
+    fn straight_sided_h() -> GrayImage {
+        GrayImage::from_fn(600, 800, |x, y| {
+            let stem = (100..200).contains(&x) || (400..500).contains(&x);
+            let bar = (200..400).contains(&x) && (360..440).contains(&y);
+            let ink = (stem || bar) && (100..700).contains(&y);
+            Luma([if ink { 0 } else { 255 }])
+        })
+    }
+
+    /// Anti-aliased ring (box-filtered coverage, 4x4 supersampling).
+    fn anti_aliased_ring(size: u32) -> GrayImage {
+        let c = size as f64 / 2.0;
+        let (outer, inner) = (size as f64 * 0.4, size as f64 * 0.25);
+        GrayImage::from_fn(size, size, |x, y| {
+            let mut ink = 0;
+            for sy in 0..4 {
+                for sx in 0..4 {
+                    let px = x as f64 + (sx as f64 + 0.5) / 4.0 - c;
+                    let py = y as f64 + (sy as f64 + 0.5) / 4.0 - c;
+                    let r = (px * px + py * py).sqrt();
+                    if r <= outer && r >= inner {
+                        ink += 1;
+                    }
+                }
+            }
+            Luma([255 - (ink * 255 / 16) as u8])
+        })
+    }
+
+    fn nn_upscale(img: &GrayImage, k: u32) -> GrayImage {
+        GrayImage::from_fn(img.width() * k, img.height() * k, |x, y| {
+            *img.get_pixel(x / k, y / k)
+        })
+    }
+
+    fn bilevel(img: &GrayImage) -> GrayImage {
+        GrayImage::from_fn(img.width(), img.height(), |x, y| {
+            Luma([if img.get_pixel(x, y).0[0] < 128 { 0 } else { 255 }])
+        })
+    }
+
+    #[test]
+    fn straight_sided_native_glyph_is_not_an_upscale() {
+        assert_eq!(nn_block_size(&straight_sided_h()), None);
+        assert!(downscale_if_blocked(&straight_sided_h()).is_none());
+    }
+
+    #[test]
+    fn native_anti_aliased_and_bilevel_curves_are_not_upscales() {
+        let ring = anti_aliased_ring(240);
+        assert_eq!(nn_block_size(&ring), None);
+        assert_eq!(nn_block_size(&bilevel(&ring)), None);
+    }
+
+    #[test]
+    fn nearest_neighbor_upscales_report_their_block_size() {
+        let ring = anti_aliased_ring(120);
+        for k in [2, 3, 4] {
+            assert_eq!(nn_block_size(&nn_upscale(&ring, k)), Some(k));
+            assert_eq!(
+                nn_block_size(&nn_upscale(&bilevel(&ring), k)),
+                Some(k)
+            );
+        }
+        // An upscaled straight-sided glyph has straight edges only; it
+        // carries no pixel-scale structure to recover.
+        assert_eq!(nn_block_size(&nn_upscale(&straight_sided_h(), 2)), None);
+    }
+
+    #[test]
+    fn downscale_recovers_the_original_pixels() {
+        let ring = anti_aliased_ring(120);
+        let (down, k) = downscale_if_blocked(&nn_upscale(&ring, 3)).unwrap();
+        assert_eq!(k, 3);
+        assert_eq!(down, ring);
+        assert!(downscale_if_blocked(&down).is_none());
+    }
 }

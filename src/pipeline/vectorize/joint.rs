@@ -96,6 +96,8 @@ pub(crate) fn trace_masters_joint(
     // 1. Extract each master's glyph contours.
     let mut sets: Vec<Vec<SubpixelContour>> = Vec::with_capacity(nm);
     let mut scales: Vec<f64> = Vec::with_capacity(nm);
+    // Edge softness of every master's raster (see `fit::reconstruct`).
+    let mut softness: Vec<f64> = Vec::with_capacity(nm);
     for (mi, m) in masters.iter().enumerate() {
         let h = m.gray.height() as f64;
         let scale = m.config.em_height / h;
@@ -104,6 +106,14 @@ pub(crate) fn trace_masters_joint(
         if cs.is_empty() {
             return Err(JointError::NoContours(mi));
         }
+        softness.push(
+            super::refine::RasterTarget::new(
+                m.gray,
+                m.config.invert,
+                1.0 / scale,
+            )
+            .edge_softness(&cs),
+        );
         sets.push(cs);
         scales.push(scale);
     }
@@ -146,6 +156,7 @@ pub(crate) fn trace_masters_joint(
                 m.config.corner_smear,
                 m.config.soft_source,
                 None,
+                softness[mi],
             ) {
                 PlanOutcome::Plan(p) => plans.push(p),
                 _ => return Err(JointError::Degenerate),
@@ -189,7 +200,7 @@ pub(crate) fn trace_masters_joint(
                     mi, ci, dev, threshold,
                 ));
             }
-            let mut p = fit::contour_to_bezpath(&fc);
+            let mut p = fit::contour_to_bezpath(&fc).0;
             p.apply_affine(Affine::scale(scales[mi]));
             paths[mi].push(p);
         }
@@ -900,13 +911,16 @@ fn fit_joint(
             segs: Vec::new(),
             is_line: Vec::new(),
             joint_kind: Vec::new(),
+            // The joint path has no pass driver: its nodes are unplanned.
+            node: Vec::new(),
         })
         .collect();
 
+    // The smoothed samples of every section column per master, and
+    // whether the column is a line.
+    let mut columns: Vec<Vec<Vec<Point>>> = Vec::with_capacity(ncols);
+    let mut column_line: Vec<bool> = Vec::with_capacity(ncols);
     for si in 0..ncols {
-        let a_kind = aligned[0][si].kind;
-        let b_kind = aligned[0][(si + 1) % ncols].kind;
-        // Section samples per master.
         let mut samples: Vec<Vec<Point>> = Vec::with_capacity(nm);
         for (mi, plan) in plans.iter().enumerate() {
             let n = plan.smoothed.len();
@@ -925,7 +939,6 @@ fn fit_joint(
                     .collect(),
             );
         }
-
         // A section is a line only when every master reads it as one.
         let all_line = (0..nm).all(|mi| {
             let n = plans[mi].smoothed.len();
@@ -936,9 +949,26 @@ fn fit_joint(
                     && fit::chord_deviation_pts(&samples[mi])
                         <= fit::SHORT_STRAIGHT_MAX_DEVIATION)
         });
-        if all_line || samples.iter().all(|s| s.len() < 3) {
-            for (mi, s) in samples.iter().enumerate() {
-                out[mi].segs.push(line_seg(s[0], s[s.len() - 1]));
+        column_line.push(all_line || samples.iter().all(|s| s.len() < 3));
+        columns.push(samples);
+    }
+    // Every master reconstructs its corners from its own boundary, with
+    // the line decisions of the shared plan (see `fit::reconstruct`).
+    let corners: Vec<Vec<Option<fit::CornerFit>>> = (0..nm)
+        .map(|mi| {
+            fit::reconstruct_corners(&plans[mi], &aligned[mi], &column_line)
+        })
+        .collect();
+
+    for si in 0..ncols {
+        let a_kind = aligned[0][si].kind;
+        let b_kind = aligned[0][(si + 1) % ncols].kind;
+        let next = (si + 1) % ncols;
+        if column_line[si] {
+            for (mi, s) in columns[si].iter().enumerate() {
+                let start = corners[mi][si].map_or(s[0], |c| c.point);
+                let end = corners[mi][next].map_or(s[s.len() - 1], |c| c.point);
+                out[mi].segs.push(line_seg(start, end));
                 out[mi].is_line.push(true);
                 out[mi].joint_kind.push(a_kind);
             }
@@ -947,15 +977,22 @@ fn fit_joint(
 
         // Unified cascade: single cubic everywhere, else inflection pair
         // everywhere, else the same equal-arc subdivision everywhere.
-        let tangents: Vec<(Vec2, Vec2)> = samples
+        let inputs: Vec<(Vec<Point>, Vec2, Vec2)> = columns[si]
             .iter()
-            .map(|s| {
-                (
-                    fit::constrained_end_tangent(s, a_kind, true),
-                    fit::constrained_end_tangent(s, b_kind, false),
+            .enumerate()
+            .map(|(mi, s)| {
+                fit::section_fit_input(
+                    s,
+                    (a_kind, b_kind),
+                    (corners[mi][si], corners[mi][next]),
+                    plans[mi].rounding.smoothed_zone(),
                 )
             })
             .collect();
+        let samples: Vec<Vec<Point>> =
+            inputs.iter().map(|(s, _, _)| s.clone()).collect();
+        let tangents: Vec<(Vec2, Vec2)> =
+            inputs.iter().map(|&(_, t0, t1)| (t0, t1)).collect();
         let singles: Vec<([Point; 4], f64)> = samples
             .iter()
             .zip(&tangents)
@@ -1279,6 +1316,9 @@ mod tests {
             ],
             is_line: vec![true; 4],
             joint_kind: vec![SplitKind::Corner; 4],
+            node: crate::pipeline::vectorize::nodes::selected_nodes(
+                &[SplitKind::Corner; 4],
+            ),
         }
     }
 

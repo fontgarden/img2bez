@@ -6,7 +6,8 @@
 use super::{
     CORNER_CONCENTRATION, CORNER_CUSP_TURN_DEG, CORNER_MIN_TOTAL_TURN_DEG,
     CORNER_SHALLOW_FLANK_MAX_DEG, CORNER_SHALLOW_MIN_TOTAL_TURN_DEG,
-    CORNER_WINDOW, Split, SplitKind,
+    CORNER_WINDOW, Split, SplitKind, cmp_by_strength, cyclic_clusters,
+    sample_center,
 };
 
 // ── Stage 2: feature detection ───────────────────────────────────────
@@ -76,17 +77,9 @@ pub(super) fn detect_round_corner_brackets(
     let net: f64 = turns.iter().sum();
     let mut out = Vec::new();
     let mut rounds = Vec::new();
-    let mut zi = 0usize;
-    while zi < cands.len() {
-        let start = cands[zi];
-        let mut end = start;
-        let mut zj = zi + 1;
-        while zj < cands.len()
-            && (cands[zj] + n - end) % n <= BRACKET_CAND_MERGE_GAP
-        {
-            end = cands[zj];
-            zj += 1;
-        }
+    for zone in cyclic_clusters(&cands, n, BRACKET_CAND_MERGE_GAP) {
+        let start = zone[0];
+        let end = zone[zone.len() - 1];
         let zone_len = (end + n - start) % n;
         // Total signed turn across the zone plus its smoothing tails.
         let mut total = 0.0f64;
@@ -98,8 +91,9 @@ pub(super) fn detect_round_corner_brackets(
         }
         // All spikes must turn the same way as the zone total: wobble
         // alternates, a designed vertex does not.
-        let sign_ok =
-            (zi..zj).all(|q| span(cands[q], c_half).signum() == total.signum());
+        let sign_ok = zone
+            .iter()
+            .all(|&q| span(q, c_half).signum() == total.signum());
         let arc = (zone_len + 2 * half) as f64;
         let r_eff = arc / total.abs().max(1e-9);
         // A notch and a spike are locally identical in turn sequence;
@@ -203,7 +197,6 @@ pub(super) fn detect_round_corner_brackets(
                 );
             }
         }
-        zi = zj;
     }
     (out, rounds)
 }
@@ -295,8 +288,9 @@ pub(super) fn count_turn_spikes(
 
 /// Detect corners: central turn over threshold, window turn at a
 /// designed-corner angle, central turn dominating the window; one vertex
-/// per cluster by non-max suppression. The window widens with sigma so
-/// heavier smoothing still collects the full turn.
+/// per cluster by non-max suppression within `suppression` samples. The
+/// window widens with sigma so heavier smoothing still collects the full
+/// turn.
 pub(super) fn detect_corners(
     turns: &[f64],
     smoothed: &[(f64, f64)],
@@ -304,6 +298,7 @@ pub(super) fn detect_corners(
     corner_deg: f64,
     sigma: f64,
     corner_smear: bool,
+    suppression: usize,
 ) -> Vec<usize> {
     let central_min = corner_deg.to_radians();
     let total_min = CORNER_MIN_TOTAL_TURN_DEG.to_radians();
@@ -546,30 +541,20 @@ pub(super) fn detect_corners(
     // Non-max suppression: within each cluster of nearby candidates keep
     // the sharpest vertex.
     candidates.sort_unstable();
-    let mut keep: Vec<usize> = Vec::new();
-    for &i in &candidates {
-        if let Some(&last) = keep.last()
-            && (i + n - last) % n <= CORNER_WINDOW
-        {
-            if turns[i].abs() > turns[last].abs() {
-                *keep.last_mut().unwrap() = i;
-            }
-            continue;
-        }
-        keep.push(i);
-    }
-    // Cyclic wrap: first and last may be the same cluster.
-    if keep.len() >= 2 {
-        let first = keep[0];
-        let last = *keep.last().unwrap();
-        if (first + n - last) % n <= CORNER_WINDOW {
-            if turns[first].abs() >= turns[last].abs() {
-                keep.pop();
-            } else {
-                keep.remove(0);
-            }
-        }
-    }
+    let center = sample_center(smoothed);
+    let mut keep: Vec<usize> = cyclic_clusters(&candidates, n, suppression)
+        .into_iter()
+        .filter_map(|cluster| {
+            cluster.into_iter().max_by(|&a, &b| {
+                cmp_by_strength(
+                    (turns[a].abs(), smoothed[a]),
+                    (turns[b].abs(), smoothed[b]),
+                    center,
+                )
+            })
+        })
+        .collect();
+    keep.sort_unstable();
     keep
 }
 
@@ -635,9 +620,15 @@ mod tests {
         let raster = RasterTarget::new(img, false, 1.0);
         let contours = extract_iso_contours(img, 127, false, 4.0);
         assert_eq!(contours.len(), 1);
-        let PlanOutcome::Plan(plan) =
-            plan_contour(&contours[0], 1.0, 12.0, false, false, Some(&raster))
-        else {
+        let PlanOutcome::Plan(plan) = plan_contour(
+            &contours[0],
+            1.0,
+            12.0,
+            false,
+            false,
+            Some(&raster),
+            raster.edge_softness(&contours),
+        ) else {
             panic!("triangle should produce a structure plan");
         };
         // Contour samples are y-up.

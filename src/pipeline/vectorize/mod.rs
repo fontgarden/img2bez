@@ -8,9 +8,13 @@
 //! decisions with one plan decided across all masters.
 
 pub(crate) mod boundary;
+pub(crate) mod driver;
 pub mod fit;
 pub mod joint;
+pub(crate) mod nodes;
+pub(crate) mod oracle;
 pub mod refine;
+pub(crate) mod structure;
 pub mod subpixel;
 
 use image::GrayImage;
@@ -74,11 +78,25 @@ pub(crate) fn glyph_contours(
 /// Trace a grayscale image into fitted bezier paths. Paths are returned
 /// in neutral em space (y-up, `0..em_height`); placement is applied later
 /// by `crate::placement`.
+#[cfg(test)]
 pub fn trace_subpixel(
     gray: &GrayImage,
     threshold: u8,
     config: &TraceOptions,
 ) -> Vec<BezPath> {
+    trace_subpixel_driven(gray, threshold, config, false).0
+}
+
+/// [`trace_subpixel`] that also returns the [`driver::PassDriver`] of
+/// every path (same order), for the cleanup passes that follow. With
+/// `record`, the drivers keep the source deviation after every pass. The
+/// paths do not depend on `record`.
+pub(crate) fn trace_subpixel_driven(
+    gray: &GrayImage,
+    threshold: u8,
+    config: &TraceOptions,
+    record: bool,
+) -> (Vec<BezPath>, Option<Vec<driver::PassDriver>>) {
     let (_image_width, image_height) = gray.dimensions();
     let height = image_height as f64;
     let scale = config.em_height / height;
@@ -86,23 +104,51 @@ pub fn trace_subpixel(
 
     let contours = glyph_contours(gray, threshold, config, min_area);
 
-    // Optional raster-loss refinement target (see `refine`).
-    let raster = config
-        .refine_raster
-        .then(|| refine::RasterTarget::new(gray, config.invert, 1.0 / scale));
+    // The coverage field: the source of the edge softness, and the
+    // optional raster-loss refinement target (see `refine`).
+    let raster = refine::RasterTarget::new(gray, config.invert, 1.0 / scale);
+    let edge_softness = raster.edge_softness(&contours);
 
-    fit_contours(&contours, image_height, config, raster.as_ref())
+    // Shadow structure stage: logs only, when switched on.
+    if structure::enabled()
+        && config.mode != crate::model::config::TraceMode::SmoothG2
+    {
+        structure::run(
+            gray,
+            threshold,
+            config,
+            &contours,
+            config.refine_raster.then_some(&raster),
+            edge_softness,
+        );
+    }
+
+    fit_contours(
+        &contours,
+        image_height,
+        config,
+        config.refine_raster.then_some(&raster),
+        edge_softness,
+        record,
+    )
 }
 
 /// Fit contours (from any source: image extraction or a signed field)
 /// into bezier paths in neutral em space. `image_height` sets the
-/// px-to-em scale exactly as in [`trace_subpixel`].
+/// px-to-em scale exactly as in [`trace_subpixel_driven`].
+/// `edge_softness` is the measured edge softness of the source raster
+/// (px, `refine::RasterTarget::edge_softness`), 0 for contours that are
+/// exact. Also returns
+/// one [`driver::PassDriver`] per path (see [`trace_subpixel_driven`]);
+/// SmoothG2 returns no drivers.
 pub(crate) fn fit_contours(
     contours: &[subpixel::SubpixelContour],
     image_height: u32,
     config: &TraceOptions,
     raster: Option<&refine::RasterTarget>,
-) -> Vec<BezPath> {
+    edge_softness: f64,
+    record: bool,
+) -> (Vec<BezPath>, Option<Vec<driver::PassDriver>>) {
     let height = image_height as f64;
     let scale = config.em_height / height;
     // SmoothG2 is realized here, not as a post-pass: a C2 spline is
@@ -118,7 +164,7 @@ pub(crate) fn fit_contours(
         let sigma = (config.smoothing * 2.0).max(0.0);
         let spacing = (accuracy_px * 4.0).max(3.0).max(sigma * 1.5);
         let transform = Affine::scale(scale);
-        return contours
+        let paths = contours
             .iter()
             .filter_map(|c| {
                 let mut p = spline_g2_contour(&c.points, spacing, sigma)?;
@@ -126,6 +172,7 @@ pub(crate) fn fit_contours(
                 Some(p)
             })
             .collect();
+        return (paths, None);
     }
     // Fitting accuracy in pixels: type quality favors minimal points over
     // pixel-perfect tracking, so allow a couple of pixels of deviation.
@@ -133,43 +180,38 @@ pub(crate) fn fit_contours(
     // Scale only — neutral em space, no baseline shift.
     let transform = Affine::scale(scale);
 
+    let trace = |c: &subpixel::SubpixelContour| {
+        let mut driver = driver::PassDriver::new(
+            &c.points,
+            scale,
+            accuracy * fit::CONSTRAINED_FIT_TOLERANCE_FACTOR,
+            record,
+        )
+        .with_edge_softness(edge_softness);
+        let mut p = fit::trace_contour_driven(
+            c,
+            accuracy,
+            config.smoothing,
+            config.corner_threshold_deg,
+            config.corner_smear,
+            config.soft_source,
+            raster,
+            edge_softness,
+            &mut driver,
+        );
+        p.apply_affine(transform);
+        (p, driver)
+    };
+
     #[cfg(feature = "parallel")]
-    let paths: Vec<BezPath> = contours
-        .par_iter()
-        .map(|c| {
-            let mut p = fit::trace_contour(
-                c,
-                accuracy,
-                config.smoothing,
-                config.corner_threshold_deg,
-                config.corner_smear,
-                config.soft_source,
-                raster,
-            );
-            p.apply_affine(transform);
-            p
-        })
-        .collect();
+    let (paths, drivers): (Vec<BezPath>, Vec<driver::PassDriver>) =
+        contours.par_iter().map(trace).unzip();
 
     #[cfg(not(feature = "parallel"))]
-    let paths: Vec<BezPath> = contours
-        .iter()
-        .map(|c| {
-            let mut p = fit::trace_contour(
-                c,
-                accuracy,
-                config.smoothing,
-                config.corner_threshold_deg,
-                config.corner_smear,
-                config.soft_source,
-                raster,
-            );
-            p.apply_affine(transform);
-            p
-        })
-        .collect();
+    let (paths, drivers): (Vec<BezPath>, Vec<driver::PassDriver>) =
+        contours.iter().map(trace).unzip();
 
-    paths
+    (paths, Some(drivers))
 }
 
 /// Resample a closed polyline at uniform arc-length `spacing` and fit

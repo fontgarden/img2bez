@@ -1,7 +1,7 @@
 // Copyright 2026 the img2bez Authors
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
-use kurbo::{Point, Vec2};
+use kurbo::Point;
 
 use crate::pipeline::vectorize::fit::{FittedContour, SplitKind};
 
@@ -12,18 +12,15 @@ use super::{
 
 /// Coverage along a fitted curve should sit near 0.5 (the iso edge); a
 /// sustained run beyond the drift bound means the outline is buried or
-/// floating — the failure averaging metrics miss. Correction may ROTATE
-/// the handle at a corner-anchored end (no tangent constraint there);
-/// length-only passes can never fix an aim error.
+/// floating — the failure averaging metrics miss. The correction fits the
+/// handle lengths again; the handle directions at a corner come from the
+/// corner reconstruction (`fit::reconstruct`) and stay.
 const VERIFY_COV_DRIFT: f64 = 0.35;
 const VERIFY_MIN_RUN: usize = 15;
 /// A fix must CURE the drift (residual run <= this), not merely reduce
 /// it: on thin strokes the probe can be half-satisfied by dragging the
 /// deviation elsewhere. Genuine aim fixes leave runs of 1-8.
 const VERIFY_MAX_RESIDUAL: usize = 8;
-/// Zero rotation first: the unrotated candidate wins ties, so clean
-/// axis-aligned corner handles stay exactly axis-aligned.
-const VERIFY_ANGLE_STEPS: [f64; 5] = [0.0, -8.0, 8.0, -16.0, 16.0];
 
 /// Worst-case coverage check: "does any stretch of the final outline sit
 /// off the ink edge", not "is the average loss acceptable".
@@ -62,8 +59,8 @@ pub(super) fn verify_coverage(
         if contour.is_line[i] {
             continue;
         }
-        // Angular freedom only at Corner joints; smooth joints, extrema,
-        // and tangent points keep their directions exactly.
+        // Only segments that end at a Corner joint are fitted again; the
+        // samples next to the corner are masked in the drift measure.
         let start_free = contour.joint_kind[i] == SplitKind::Corner;
         let end_free = contour.joint_kind[(i + 1) % n] == SplitKind::Corner;
         let run = drift_run(&contour.segs[i], start_free, end_free);
@@ -85,40 +82,19 @@ pub(super) fn verify_coverage(
             continue;
         }
         let base_loss = band_loss(&band, &polys[i], ink_left);
-        let rot = |v: Vec2, deg: f64| -> Vec2 {
-            let (s, c) = deg.to_radians().sin_cos();
-            Vec2::new(v.x * c - v.y * s, v.x * s + v.y * c)
-        };
-        let mut best: Option<([Point; 4], f64, usize)> = None;
-        for &da in VERIFY_ANGLE_STEPS.iter() {
-            if da != 0.0 && !start_free {
-                continue;
-            }
-            for &db in VERIFY_ANGLE_STEPS.iter() {
-                if db != 0.0 && !end_free {
-                    continue;
-                }
-                let (cand, loss) = optimize_handles(
-                    seg[0],
-                    rot(u0.normalize(), da),
-                    rot(u1.normalize(), db),
-                    seg[3],
-                    (u0.hypot(), u1.hypot()),
-                    &band,
-                    ink_left,
-                    &[],
-                    &[],
-                );
-                let cand_run = drift_run(&cand, start_free, end_free);
-                match &best {
-                    Some((_, _, r)) if cand_run >= *r => {}
-                    _ => best = Some((cand, loss, cand_run)),
-                }
-                // Strict `>=`: ties keep the less-rotated candidate.
-            }
-        }
-        if let Some((cand, cand_loss, cand_run)) = best
-            && cand_run * 2 <= run
+        let (cand, cand_loss) = optimize_handles(
+            seg[0],
+            u0.normalize(),
+            u1.normalize(),
+            seg[3],
+            (u0.hypot(), u1.hypot()),
+            &band,
+            ink_left,
+            &[],
+            &[],
+        );
+        let cand_run = drift_run(&cand, start_free, end_free);
+        if cand_run * 2 <= run
             && cand_run <= VERIFY_MAX_RESIDUAL
             && cand_loss <= base_loss
         {

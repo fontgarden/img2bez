@@ -138,7 +138,276 @@ pub(super) fn drop_arc_chain_runs(
 /// never start inside a corner's rounding zone; accepted runs extend with
 /// a relaxed floor only if the extension reaches a corner; diagonal runs
 /// are kept only when anchored (`keep_anchored_runs`).
+///
+/// Growth is greedy along the travel direction, so one scan finds each
+/// run's far end where the straightness breaks and its near end wherever
+/// the scan happened to start. The scan runs in both directions. Each scan
+/// passes the filters that were designed for one greedy scan (anchoring,
+/// then the arc-chain veto, which reads that scan's segmentation); a
+/// straight is kept only where the two filtered scans agree
+/// (`consensus_runs`), so the result does not depend on the travel
+/// direction and a run that one scan's segmentation lets through and the
+/// other's rejects is not added.
 pub(super) fn detect_straight_runs(
+    smoothed: &[(f64, f64)],
+    turns: &[f64],
+    corners: &[usize],
+    n: usize,
+) -> Vec<(usize, usize)> {
+    let filtered = |runs: Vec<(usize, usize)>,
+                    smoothed: &[(f64, f64)],
+                    turns: &[f64],
+                    corners: &[usize]| {
+        let runs = keep_anchored_runs(runs, smoothed, turns, corners, n);
+        drop_arc_chain_runs(runs, smoothed, turns, n)
+    };
+    let forward = filtered(
+        scan_runs(smoothed, turns, corners, n),
+        smoothed,
+        turns,
+        corners,
+    );
+    let rev = |i: usize| n - 1 - i;
+    let r_smoothed: Vec<(f64, f64)> = smoothed.iter().rev().copied().collect();
+    let r_turns: Vec<f64> = turns.iter().rev().map(|t| -t).collect();
+    let mut r_corners: Vec<usize> = corners.iter().map(|&c| rev(c)).collect();
+    r_corners.sort_unstable();
+    let backward: Vec<(usize, usize)> = filtered(
+        scan_runs(&r_smoothed, &r_turns, &r_corners, n),
+        &r_smoothed,
+        &r_turns,
+        &r_corners,
+    )
+    .into_iter()
+    .map(|(a, b)| (rev(b), rev(a)))
+    .collect();
+    let runs = consensus_runs(&forward, &backward, turns, smoothed, corners, n);
+    keep_anchored_runs(runs, smoothed, turns, corners, n)
+}
+
+/// Distance of a point from the least-squares line of `points`.
+fn line_distance(points: &[(f64, f64)]) -> impl Fn((f64, f64)) -> f64 {
+    let k = points.len().max(1) as f64;
+    let cx = points.iter().map(|p| p.0).sum::<f64>() / k;
+    let cy = points.iter().map(|p| p.1).sum::<f64>() / k;
+    let (mut sxx, mut sxy, mut syy) = (0.0, 0.0, 0.0);
+    for p in points {
+        let (dx, dy) = (p.0 - cx, p.1 - cy);
+        sxx += dx * dx;
+        sxy += dx * dy;
+        syy += dy * dy;
+    }
+    let angle = 0.5 * (2.0 * sxy).atan2(sxx - syy);
+    let (ux, uy) = (angle.cos(), angle.sin());
+    move |p| ((p.0 - cx) * uy - (p.1 - cy) * ux).abs()
+}
+
+/// Combine the runs of the forward and the backward scan. A forward and
+/// a backward run that overlap by at least half of the shorter one find
+/// the same straight. Growth reaches past the true end of a straight
+/// within the loose envelope of a long run, so each scan's far end
+/// overshoots into the next round and its near end falls short. A group
+/// keeps the core that both scans cover and extends it toward their union
+/// while the samples stay near the core's line; a group without such a
+/// core ends midway between the two scans' ends. A run that the other
+/// scan did not find is dropped: the two scans differ only in where the
+/// greedy growth starts and stops, so a straight that only one of them
+/// finds is an artifact of that scan's segmentation. Where two of the
+/// resulting runs still overlap, they are cut at the sample of largest
+/// turn inside the overlap, and a run inside another is dropped. Every
+/// step treats the two scans alike.
+fn consensus_runs(
+    forward: &[(usize, usize)],
+    backward: &[(usize, usize)],
+    turns: &[f64],
+    smoothed: &[(f64, f64)],
+    corners: &[usize],
+    n: usize,
+) -> Vec<(usize, usize)> {
+    let near_corner = |i: usize| {
+        corners.iter().any(|&c| {
+            let d = (i + n - c) % n;
+            d.min(n - d) <= SPLIT_SNAP_SAMPLES
+        })
+    };
+    let len = |r: (usize, usize)| (r.1 + n - r.0) % n;
+    // Sample steps of `b` that lie inside `a`.
+    let overlap = |a: (usize, usize), b: (usize, usize)| -> usize {
+        (0..len(b))
+            .filter(|&q| ((b.0 + q) % n + n - a.0) % n < len(a))
+            .count()
+    };
+    let runs: Vec<(usize, usize)> =
+        forward.iter().chain(backward).copied().collect();
+    let nf = forward.len();
+    // Union-find over the pairs that find the same straight.
+    let mut group: Vec<usize> = (0..runs.len()).collect();
+    fn root(g: &mut [usize], i: usize) -> usize {
+        let mut r = i;
+        while g[r] != r {
+            r = g[r];
+        }
+        g[i] = r;
+        r
+    }
+    for f in 0..nf {
+        for b in nf..runs.len() {
+            let shorter = len(runs[f]).min(len(runs[b]));
+            if 2 * overlap(runs[f], runs[b]) >= shorter.max(1) {
+                let (rf, rb) = (root(&mut group, f), root(&mut group, b));
+                group[rf] = rb;
+            }
+        }
+    }
+    // Each group spans from the start that no other member covers to the
+    // end that no other member covers. Where both scans found the
+    // straight, it keeps only the samples that both scans cover: growth
+    // runs on past the true end of a straight within the loose envelope
+    // of a long run, so the far end of each scan overshoots into the next
+    // round, and the near ends of the other scan do not.
+    let mut merged: Vec<(usize, usize)> = Vec::new();
+    for g in 0..runs.len() {
+        let ids: Vec<usize> = (0..runs.len())
+            .filter(|&i| root(&mut group, i) == g)
+            .collect();
+        let members: Vec<(usize, usize)> =
+            ids.iter().map(|&i| runs[i]).collect();
+        if members.is_empty() {
+            continue;
+        }
+        // Sample `p` lies strictly inside another member than `me`.
+        let covered_by_other = |p: usize, me: usize| {
+            members.iter().enumerate().any(|(k, &m)| {
+                let r = (p + n - m.0) % n;
+                k != me && r > 0 && r < len(m)
+            })
+        };
+        let start = members
+            .iter()
+            .enumerate()
+            .find(|&(k, m)| !covered_by_other(m.0, k))
+            .map(|(_, m)| m.0)
+            .unwrap_or(members[0].0);
+        let end = members
+            .iter()
+            .enumerate()
+            .find(|&(k, m)| !covered_by_other(m.1, k))
+            .map(|(_, m)| m.1)
+            .unwrap_or(members[0].1);
+        // Cover of one scan, as offsets from the group start.
+        let cover = |fwd: bool| -> Option<(usize, usize)> {
+            ids.iter()
+                .filter(|&&i| (i < nf) == fwd)
+                .map(|&i| {
+                    let a = (runs[i].0 + n - start) % n;
+                    (a, a + len(runs[i]))
+                })
+                .reduce(|x, y| (x.0.min(y.0), x.1.max(y.1)))
+        };
+        // A straight that only one scan found is dropped (see above).
+        let (Some(f), Some(b)) = (cover(true), cover(false)) else {
+            continue;
+        };
+        // Each end lies midway between the two scans' ends there:
+        // the far end of one scan and the near end of the other.
+        // Of two middle samples, the one of larger turn.
+        let center = super::sample_center(smoothed);
+        let mid = |x: usize, y: usize| -> usize {
+            let (a, b) = ((x + y) / 2, (x + y).div_ceil(2));
+            let (pa, pb) = ((start + a) % n, (start + b) % n);
+            match super::cmp_by_strength(
+                (turns[pa].abs(), smoothed[pa]),
+                (turns[pb].abs(), smoothed[pb]),
+                center,
+            ) {
+                std::cmp::Ordering::Less => b,
+                _ => a,
+            }
+        };
+        let (mut lo, mut hi) = (f.0.max(b.0), f.1.min(b.1));
+        if lo + 2 > hi {
+            (lo, hi) = (mid(f.0, b.0), mid(f.1, b.1));
+        } else {
+            // The core both scans cover, extended toward the union
+            // while the samples stay near the core's least-squares
+            // line: within the run floor plus the envelope slope
+            // times the extension length. The scans measured the
+            // envelope of the whole chord, which lets a long run
+            // reach far into the next round.
+            let total = len((start, end));
+            let at = |off: usize| smoothed[(start + off) % n];
+            let core: Vec<(f64, f64)> = (lo..=hi).map(at).collect();
+            let off_line = line_distance(&core);
+            let floor = |off: usize, from: usize| {
+                let base = if near_corner((start + off) % n) {
+                    CORNER_FLAT_DEV_FLOOR
+                } else {
+                    STRAIGHT_DEV_FLOOR
+                };
+                base + dist(at(off), at(from)) * STRAIGHT_DEV_SLOPE
+            };
+            let (core_lo, core_hi) = (lo, hi);
+            while lo > 0 && off_line(at(lo - 1)) <= floor(lo - 1, core_lo) {
+                lo -= 1;
+            }
+            while hi < total && off_line(at(hi + 1)) <= floor(hi + 1, core_hi) {
+                hi += 1;
+            }
+        }
+        if lo < hi {
+            merged.push(((start + lo) % n, (start + hi) % n));
+        }
+    }
+    merged.sort_unstable();
+    merged.dedup();
+    // Drop a run inside another. Neighbors that overlap, or that leave a
+    // gap the plan's endpoint snap (SPLIT_SNAP_SAMPLES) closes anyway,
+    // meet at the sharpest sample between their ends: the snap would
+    // otherwise keep whichever end it met first, which depends on the
+    // travel direction.
+    let inside = |a: (usize, usize), b: (usize, usize)| {
+        a != b
+            && (a.0 + n - b.0) % n <= len(b)
+            && (a.0 + n - b.0) % n + len(a) <= len(b)
+    };
+    let all = merged.clone();
+    merged.retain(|&a| !all.iter().any(|&b| inside(a, b)));
+    let center = super::sample_center(smoothed);
+    let m = merged.len();
+    if m >= 2 {
+        for k in 0..m {
+            let next = (k + 1) % m;
+            let (a, b) = (merged[k], merged[next]);
+            let ov = (a.1 + n - b.0) % n;
+            let gap = (b.0 + n - a.1) % n;
+            let (from, span) = if ov > 0 && ov < len(b).min(len(a)) {
+                (b.0, ov)
+            } else if gap > 0 && gap <= SPLIT_SNAP_SAMPLES {
+                (a.1, gap)
+            } else {
+                continue;
+            };
+            let cut = (0..=span)
+                .map(|q| (from + q) % n)
+                .max_by(|&x, &y| {
+                    super::cmp_by_strength(
+                        (turns[x].abs(), smoothed[x]),
+                        (turns[y].abs(), smoothed[y]),
+                        center,
+                    )
+                })
+                .unwrap_or(from);
+            merged[k].1 = cut;
+            merged[next].0 = cut;
+        }
+    }
+    merged.retain(|&r| len(r) >= 2);
+    merged
+}
+
+/// One greedy scan for straight runs along the travel direction (see
+/// `detect_straight_runs`).
+fn scan_runs(
     smoothed: &[(f64, f64)],
     turns: &[f64],
     corners: &[usize],
@@ -151,17 +420,28 @@ pub(super) fn detect_straight_runs(
         })
     };
     let mut runs = Vec::new();
-    // Start scanning where no straight run can be (a corner, else the
-    // most curved sample), so a seam-wrapping run is not split in two.
-    let origin = corners.first().copied().unwrap_or_else(|| {
-        (0..n)
-            .max_by(|&a, &b| {
-                let da = chord_deviation(&nine_point_window(smoothed, a, n));
-                let db = chord_deviation(&nine_point_window(smoothed, b, n));
-                da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+    // Start scanning where no straight run can be (the sharpest corner,
+    // else the most curved sample), so a seam-wrapping run is not split
+    // in two. Chosen by geometry, so both scan directions start there.
+    let center = super::sample_center(smoothed);
+    let strongest = |cands: &mut dyn Iterator<Item = (usize, f64)>| {
+        cands
+            .max_by(|&(a, sa), &(b, sb)| {
+                super::cmp_by_strength(
+                    (sa, smoothed[a]),
+                    (sb, smoothed[b]),
+                    center,
+                )
             })
-            .unwrap_or(0)
-    });
+            .map(|(i, _)| i)
+    };
+    let origin = strongest(&mut corners.iter().map(|&c| (c, turns[c].abs())))
+        .or_else(|| {
+            strongest(&mut (0..n).map(|i| {
+                (i, chord_deviation(&nine_point_window(smoothed, i, n)))
+            }))
+        })
+        .unwrap_or(0);
     let on_corner_rounding = |idx: usize| -> bool {
         corners.iter().any(|&c| {
             let d = (idx + n - c) % n;
@@ -275,7 +555,7 @@ pub(super) fn detect_straight_runs(
         i = j.max(i + 1);
     }
 
-    keep_anchored_runs(runs, smoothed, turns, corners, n)
+    runs
 }
 
 /// Filter runs down to the anchored ones: axis-aligned, corner-
