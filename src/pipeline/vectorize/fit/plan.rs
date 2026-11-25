@@ -251,7 +251,6 @@ pub(in crate::pipeline::vectorize) fn plan_contour(
         rounding,
         splits,
         line_sections,
-        rounds,
     })
 }
 

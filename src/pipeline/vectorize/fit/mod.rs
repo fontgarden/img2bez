@@ -178,12 +178,6 @@ const FREE_DIR_AXIS_SNAP_DEG: f64 = 15.0;
 
 // Post-fit cleanup.
 
-/// A curve between two lines shorter than this chord (px) is a
-/// rasterization-rounded corner; reconstruct the sharp corner if the
-/// line intersection is within the reach (guards curved joins).
-const CORNER_SLIVER_MAX_CHORD: f64 = 32.0;
-const CORNER_SLIVER_MAX_REACH: f64 = 15.0;
-
 /// Cubics with chords up to this length (px) get their handle lengths
 /// clamped to SHORT_CUBIC_MAX_HANDLE of the chord.
 const SHORT_CUBIC_MAX_CHORD: f64 = 15.0;
@@ -306,7 +300,6 @@ pub(super) fn trace_contour_driven(
         }
         PlanOutcome::Plan(plan) => plan,
     };
-    let n = plan.smoothed.len();
     driver.target(&plan.smoothed, &plan.splits);
 
     // Raster refinement runs after G1 alignment (handle directions final)
@@ -319,19 +312,11 @@ pub(super) fn trace_contour_driven(
         fitted,
         merge_collinear_lines,
     );
-    let round_points: Vec<Point> = plan
-        .rounds
-        .iter()
-        .map(|&(a, b)| {
-            let (x, y) = plan.smoothed[(a + ((b + n - a) % n) / 2) % n];
-            Point::new(x, y)
-        })
-        .collect();
     let fitted = driver.fitted(
         "collapse_corner_slivers",
         Acceptance::PerSegment,
         fitted,
-        |c| collapse_corner_slivers(c, &round_points),
+        |c| collapse_corner_slivers(c, &plan),
     );
     let fitted = driver.fitted(
         "collapse_micro_lines",
@@ -378,8 +363,6 @@ pub(super) struct ContourPlan {
     pub(super) rounding: Rounding,
     pub(super) splits: Vec<Split>,
     pub(super) line_sections: Vec<(usize, usize)>,
-    /// Designed rounds that got no corner split, as sample ranges.
-    pub(super) rounds: Vec<(usize, usize)>,
 }
 
 pub(super) enum PlanOutcome {

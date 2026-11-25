@@ -106,7 +106,7 @@ impl Rounding {
     /// that is narrower than the spacing, and a wedge that turns by `t`
     /// has that width at `spacing / 2 * tan(t / 2)` from its vertex. The
     /// wedge term is cut where `corner_retreat` is cut.
-    fn corner_reach(&self, turn: f64) -> f64 {
+    pub(super) fn corner_reach(&self, turn: f64) -> f64 {
         let half = (turn.abs() / 2.0).min(std::f64::consts::FRAC_PI_2);
         let wedge = half.tan().clamp(1.0, GAUSSIAN_SUPPORT_SIGMAS);
         corner_retreat(self.edge_sigma, turn) + 0.5 * SAMPLE_SPACING * wedge
@@ -280,7 +280,7 @@ fn meet(a: &EndModel, b: &EndModel) -> Result<(f64, f64), Miss> {
 
 /// Distance from `p` to the polyline through the boundary samples within
 /// `half` samples of sample `center`.
-fn distance_to_boundary(
+pub(super) fn distance_to_boundary(
     boundary: &[(f64, f64)],
     center: usize,
     half: usize,
@@ -656,5 +656,54 @@ mod tests {
         assert!(
             retain_sharp_corners(middles, &[], &round, &crisp, 12.0).is_empty()
         );
+    }
+
+    #[test]
+    fn sliver_collapse_makes_the_same_decision() {
+        // The fitted outline of `square(6.0)`: four lines and four quarter
+        // circles. `collapse_corner_slivers` replaces the circles with
+        // sharp corners exactly where `retain_sharp_corners` keeps the
+        // corners: at a softness of 4 px, not at 0.5 px.
+        const R: f64 = 6.0;
+        let (boundary, _) = square(R);
+        let k = R * 0.552_284_749_830_793_6;
+        let dirs = [(1.0, 0.0), (0.0, 1.0), (-1.0, 0.0), (0.0, -1.0)];
+        let starts = [(0.0, 0.0), (SIDE, 0.0), (SIDE, SIDE), (0.0, SIDE)];
+        let mut segs = Vec::new();
+        for side in 0..4 {
+            let d = Vec2::new(dirs[side].0, dirs[side].1);
+            let e = Vec2::new(dirs[(side + 1) % 4].0, dirs[(side + 1) % 4].1);
+            let s = Point::new(starts[side].0, starts[side].1);
+            let a = s + d * R;
+            let b = s + d * (SIDE - R);
+            segs.push(crate::model::geom::line_seg(a, b));
+            let c = s + d * SIDE + e * R;
+            segs.push([b, b + d * k, c - e * k, c]);
+        }
+        let contour = super::super::FittedContour {
+            is_line: (0..8).map(|i| i % 2 == 0).collect(),
+            joint_kind: vec![SplitKind::Corner; 8],
+            segs,
+        };
+        let collapsed = |edge_sigma: f64| {
+            let plan = ContourPlan {
+                smoothed: boundary.clone(),
+                boundary: boundary.clone(),
+                rounding: Rounding {
+                    smooth_sigma: 1.2,
+                    edge_sigma,
+                },
+                splits: Vec::new(),
+                line_sections: Vec::new(),
+            };
+            super::super::finish::collapse_corner_slivers(
+                contour.clone(),
+                &plan,
+            )
+            .segs
+            .len()
+        };
+        assert_eq!(collapsed(4.0), 4);
+        assert_eq!(collapsed(0.5), 8);
     }
 }
