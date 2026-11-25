@@ -13,6 +13,7 @@ pub mod fit;
 pub mod joint;
 pub(crate) mod oracle;
 pub mod refine;
+pub(crate) mod structure;
 pub mod subpixel;
 
 use image::GrayImage;
@@ -106,6 +107,13 @@ pub(crate) fn trace_subpixel_driven(
     let raster = config
         .refine_raster
         .then(|| refine::RasterTarget::new(gray, config.invert, 1.0 / scale));
+
+    // Shadow structure stage: logs only, when switched on.
+    if structure::enabled()
+        && config.mode != crate::model::config::TraceMode::SmoothG2
+    {
+        structure::run(gray, threshold, config, &contours, raster.as_ref());
+    }
 
     fit_contours(&contours, image_height, config, raster.as_ref(), record)
 }

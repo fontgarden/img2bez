@@ -22,7 +22,10 @@ mod sections;
 pub(super) use finish::{
     cap_handle_reach, harmonize, smooth_joins, tame_short_cubic_handles,
 };
-pub(super) use plan::{plan_contour, vertex_turns};
+pub(super) use plan::{
+    Detections, detect_structure, gaussian_smooth_closed, plan_contour,
+    resample_closed, vertex_turns,
+};
 pub(super) use sections::{
     constrained_cubic_fit, constrained_end_tangent, fit_split_at_inflection,
 };
@@ -38,7 +41,7 @@ use sections::fit_sections;
 // Resampling and smoothing.
 
 /// Arc-length spacing of resampled boundary points.
-const SAMPLE_SPACING: f64 = 1.0;
+pub(in crate::pipeline::vectorize) const SAMPLE_SPACING: f64 = 1.0;
 
 /// Gaussian smoothing sigma (samples) applied before feature detection.
 const SMOOTH_SIGMA: f64 = 1.2;
@@ -211,7 +214,7 @@ const MICRO_LINE_MAX_TURN: f64 = 25.0;
 // ── Structure types ──────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum SplitKind {
+pub(in crate::pipeline::vectorize) enum SplitKind {
     Corner,
     /// Straight-run endpoint: tangent constrained to the line direction.
     Tangent,
@@ -226,9 +229,9 @@ pub(super) enum SplitKind {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub(super) struct Split {
-    pub(super) idx: usize,
-    pub(super) kind: SplitKind,
+pub(in crate::pipeline::vectorize) struct Split {
+    pub(in crate::pipeline::vectorize) idx: usize,
+    pub(in crate::pipeline::vectorize) kind: SplitKind,
 }
 
 /// One contour's worth of fitted segments plus per-joint metadata.
