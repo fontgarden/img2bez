@@ -73,7 +73,10 @@ pub(in crate::pipeline::vectorize) fn plan_corner_fits(
 /// constrained cubic, then an inflection-split pair, then
 /// `fit_open_samples` subdivision. A corner split takes its position and
 /// tangents from `reconstruct_corners`.
-pub(super) fn fit_sections(plan: &ContourPlan, accuracy: f64) -> FittedContour {
+pub(super) fn fit_sections(
+    plan: &ContourPlan,
+    accuracy: f64,
+) -> (FittedContour, Vec<Node>) {
     let splits = &plan.splits;
     let ns = splits.len();
     let sections = plan_sections(plan);
@@ -171,12 +174,14 @@ pub(super) fn fit_sections(plan: &ContourPlan, accuracy: f64) -> FittedContour {
             }
         }
     }
-    FittedContour {
-        segs,
-        is_line,
-        joint_kind,
+    (
+        FittedContour {
+            segs,
+            is_line,
+            joint_kind,
+        },
         node,
-    }
+    )
 }
 
 /// The samples and the two end tangents that a curved section is fitted

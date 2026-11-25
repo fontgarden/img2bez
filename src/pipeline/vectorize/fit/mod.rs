@@ -10,7 +10,6 @@
 use kurbo::{BezPath, PathEl, Point, Vec2};
 
 use super::driver::{Acceptance, PassDriver};
-use super::nodes::{ContourTags, Node};
 use super::subpixel::SubpixelContour;
 
 mod corners;
@@ -229,7 +228,7 @@ pub(in crate::pipeline::vectorize) struct Split {
 }
 
 /// One contour's worth of fitted segments plus per-joint metadata.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(super) struct FittedContour {
     /// Cubic segments; lines are degenerate cubics with handles at 1/3
     /// and 2/3 of the chord, and `is_line[i]` remembers which is which.
@@ -237,10 +236,6 @@ pub(super) struct FittedContour {
     pub(super) is_line: Vec<bool>,
     /// Kind of the joint at the START of segment i (= end of segment i-1).
     pub(super) joint_kind: Vec<SplitKind>,
-    /// Identity of the joint at the start of segment i (see
-    /// `super::nodes`). Passes do not maintain it: the pass driver sets
-    /// it after every pass. Empty for a contour without a plan.
-    pub(super) node: Vec<Node>,
 }
 
 impl FittedContour {
@@ -314,8 +309,8 @@ pub(super) fn trace_contour_driven(
 
     // Raster refinement runs after G1 alignment (handle directions final)
     // but before G2 harmonization (style keeps the last word).
-    let fitted = fit_sections(&plan, accuracy);
-    driver.enter("fit_sections", &fitted);
+    let (fitted, nodes) = fit_sections(&plan, accuracy);
+    driver.enter("fit_sections", &fitted, nodes);
     let fitted = driver.fitted(
         "merge_collinear_lines",
         Acceptance::PerSegment,
@@ -358,9 +353,7 @@ pub(super) fn trace_contour_driven(
         fitted,
         cap_handle_reach,
     );
-    let (path, tags) = contour_to_bezpath(&fitted);
-    driver.leave(tags);
-    path
+    contour_to_bezpath(&fitted)
 }
 
 /// The structure plan for one contour — every structural decision the
@@ -389,24 +382,11 @@ pub(super) enum PlanOutcome {
 
 // ── Assembly ─────────────────────────────────────────────────────────
 
-/// Emit the fitted segments as a closed BezPath (lines as LineTo), with
-/// the tags of every segment. A contour whose node records do not match
-/// its segments has unplanned tags.
-pub(super) fn contour_to_bezpath(
-    contour: &FittedContour,
-) -> (BezPath, ContourTags) {
-    let tags = if contour.node.len() == contour.segs.len() {
-        ContourTags {
-            joint_kind: contour.joint_kind.iter().map(|&k| k.into()).collect(),
-            is_line: contour.is_line.clone(),
-            node: contour.node.clone(),
-        }
-    } else {
-        ContourTags::unplanned(contour.is_line.clone())
-    };
+/// Emit the fitted segments as a closed BezPath (lines as LineTo).
+pub(super) fn contour_to_bezpath(contour: &FittedContour) -> BezPath {
     let mut path = BezPath::new();
     if contour.segs.is_empty() {
-        return (path, tags);
+        return path;
     }
     path.move_to(contour.segs[0][0]);
     for (i, seg) in contour.segs.iter().enumerate() {
@@ -417,7 +397,7 @@ pub(super) fn contour_to_bezpath(
         }
     }
     path.push(PathEl::ClosePath);
-    (path, tags)
+    path
 }
 
 /// Fit a whole closed loop with no structural splits.
@@ -429,10 +409,9 @@ fn fit_samples_closed(smoothed: &[(f64, f64)], accuracy: f64) -> BezPath {
     let c = FittedContour {
         joint_kind: vec![SplitKind::FitterJoint; segs.len()],
         is_line: vec![false; segs.len()],
-        node: Vec::new(),
         segs,
     };
-    contour_to_bezpath(&c).0
+    contour_to_bezpath(&c)
 }
 
 // ── Order-free decisions (see `crate::pipeline::order`) ──────────────
@@ -560,7 +539,6 @@ mod tests {
                 SplitKind::Corner,
                 SplitKind::Corner,
             ],
-            node: Vec::new(),
         };
         let cubic = CubicBez::new(seg[0], seg[1], seg[2], seg[3]);
         let mut ring: Vec<(f64, f64)> = (0..=200)

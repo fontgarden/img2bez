@@ -193,7 +193,7 @@ pub(crate) fn trace_masters_joint(
                     mi, ci, dev, threshold,
                 ));
             }
-            let mut p = fit::contour_to_bezpath(&fc).0;
+            let mut p = fit::contour_to_bezpath(&fc);
             p.apply_affine(Affine::scale(scales[mi]));
             paths[mi].push(p);
         }
@@ -905,7 +905,6 @@ fn fit_joint(
             is_line: Vec::new(),
             joint_kind: Vec::new(),
             // The joint path has no pass driver: its nodes are unplanned.
-            node: Vec::new(),
         })
         .collect();
 
@@ -1309,9 +1308,6 @@ mod tests {
             ],
             is_line: vec![true; 4],
             joint_kind: vec![SplitKind::Corner; 4],
-            node: crate::pipeline::vectorize::nodes::selected_nodes(
-                &[SplitKind::Corner; 4],
-            ),
         }
     }
 

@@ -11,7 +11,9 @@
 //!
 //! One [`PassDriver`] belongs to one contour. It runs the fit and refine
 //! passes on the pixel-space [`FittedContour`] and then, through
-//! [`run_paths`], the cleanup passes on the font-unit path.
+//! [`run_paths`], the cleanup passes on the font-unit path. Section fitting
+//! supplies the initial node identities. The driver owns them from then on
+//! and updates them against the accepted geometry after each edit.
 //!
 //! # Budget
 //!
@@ -719,14 +721,6 @@ impl Run {
     }
 }
 
-/// The node records and joint kinds of an outline after a pass, and the
-/// structure edits of the pass (see `super::nodes`).
-struct Carried {
-    node: Vec<Node>,
-    joint_kind: Vec<NodeKind>,
-    edits: PassEdits,
-}
-
 /// The best one-to-one correspondence of the joints of two outlines with
 /// the same segment count and no common segment: a cyclic shift, in the
 /// same or the opposite direction, with the least sum of joint
@@ -771,17 +765,17 @@ fn cyclic_pairs(before: &Shape, after: &Shape) -> Vec<(usize, usize)> {
 /// and refine passes); without it, a kept node keeps its joint kind and
 /// a new node is [`NodeKind::Unclassified`]. `px_per_unit` converts
 /// distances to source pixels.
-#[allow(clippy::too_many_arguments)] // both outlines with their tags
-fn carry(
+fn reconcile_tags(
+    tags: ContourTags,
+    next_serial: &mut u32,
     pass: &'static str,
     before: &Shape,
-    before_node: &[Node],
-    before_kinds: &[NodeKind],
-    after: &Shape,
+    after: Shape,
     after_kinds: Option<&[NodeKind]>,
-    next_serial: &mut u32,
     px_per_unit: f64,
-) -> Carried {
+) -> (ContourTags, PassEdits) {
+    let before_node = tags.node;
+    let before_kinds = tags.joint_kind;
     let (na, nb) = (after.segs.len(), before.segs.len());
     let mut edits = PassEdits {
         pass,
@@ -790,10 +784,10 @@ fn carry(
     // Candidate pairs (joint after, joint before) from the alignment.
     let mut pairs: Vec<(usize, usize)> = Vec::new();
     if na > 0 && nb > 0 {
-        let diff = Diff::align(before, after, Acceptance::PerSegment);
+        let diff = Diff::align(before, &after, Acceptance::PerSegment);
         if diff.anchors.is_empty() {
             if na == nb {
-                pairs = cyclic_pairs(before, after);
+                pairs = cyclic_pairs(before, &after);
             }
         } else {
             for (j, &(k, i)) in diff.anchors.iter().enumerate() {
@@ -886,11 +880,14 @@ fn carry(
             edits.spans_removed[usize::from(before.is_line[i])] += 1;
         }
     }
-    Carried {
-        node,
-        joint_kind,
+    (
+        ContourTags {
+            node,
+            joint_kind,
+            is_line: after.is_line,
+        },
         edits,
-    }
+    )
 }
 
 /// An outline made of parts of the outlines before and after a pass.
@@ -1303,9 +1300,8 @@ pub(crate) struct PassDriver {
     guard: Option<Guard>,
     /// Font units per source pixel.
     units_per_px: f64,
-    /// The tags of the font-unit path, from the end of the fit passes;
-    /// `None` before that, and after a pass whose outline is not one
-    /// closed contour.
+    /// Node and span tags from section fitting through font-unit cleanup.
+    /// Absent before entry or when a path loses its correspondence.
     tags: Option<ContourTags>,
     /// The serial number of the next new node.
     next_serial: u32,
@@ -1374,13 +1370,23 @@ impl PassDriver {
         &mut self,
         stage: &'static str,
         contour: &FittedContour,
+        node: Vec<Node>,
     ) {
         if let Some(l) = self.ledger.as_mut() {
             l.record_fitted(stage, contour);
         }
-        self.structure.entry = contour.node.iter().map(|n| n.kind).collect();
-        self.next_serial =
-            contour.node.iter().map(|n| n.id.0 + 1).max().unwrap_or(0);
+        self.structure.entry = node.iter().map(|n| n.kind).collect();
+        self.next_serial = node.iter().map(|n| n.id.0 + 1).max().unwrap_or(0);
+        self.tags = Some(ContourTags {
+            joint_kind: contour
+                .joint_kind
+                .iter()
+                .copied()
+                .map(Into::into)
+                .collect(),
+            is_line: contour.is_line.clone(),
+            node,
+        });
     }
 
     /// [`Self::enter`] for a contour that skips the fit passes and is
@@ -1394,12 +1400,6 @@ impl PassDriver {
         let n = self.tags.as_ref().map_or(0, |t| t.node.len());
         self.structure.entry = vec![NodeKind::Unplanned; n];
         self.next_serial = n as u32;
-    }
-
-    /// Take the tags of the contour at the end of the fit passes, for the
-    /// cleanup passes on its path.
-    pub(super) fn leave(&mut self, tags: ContourTags) {
-        self.tags = Some(tags);
     }
 
     /// Record the edits of one pass when the ledger is reported.
@@ -1418,7 +1418,7 @@ impl PassDriver {
         run: impl FnOnce(FittedContour) -> FittedContour,
     ) -> FittedContour {
         let before = contour.clone();
-        let mut result = match self.guard.as_mut() {
+        let result = match self.guard.as_mut() {
             None => run(contour),
             Some(guard) => {
                 let proposal = run(contour);
@@ -1446,30 +1446,24 @@ impl PassDriver {
                             .collect(),
                         segs: hybrid.shape.segs,
                         is_line: hybrid.shape.is_line,
-                        node: Vec::new(),
                     },
                 }
             }
         };
-        if before.node.len() == before.segs.len() {
-            let kinds = |c: &FittedContour| -> Vec<NodeKind> {
-                c.joint_kind.iter().map(|&k| k.into()).collect()
-            };
-            let after_kinds = kinds(&result);
-            let carried = carry(
+        if self.tags.is_some() && before != result {
+            let kinds = result
+                .joint_kind
+                .iter()
+                .copied()
+                .map(Into::into)
+                .collect::<Vec<_>>();
+            self.carry(
                 pass,
                 &Shape::from_fitted(&before),
-                &before.node,
-                &kinds(&before),
-                &Shape::from_fitted(&result),
-                Some(&after_kinds),
-                &mut self.next_serial,
+                Shape::from_fitted(&result),
+                Some(&kinds),
                 1.0,
             );
-            result.node = carried.node;
-            self.record_edits(carried.edits);
-        } else {
-            result.node = Vec::new();
         }
         if let Some(l) = self.ledger.as_mut() {
             l.record_fitted(pass, &result);
@@ -1511,43 +1505,52 @@ impl PassDriver {
         before: &BezPath,
         after: &BezPath,
     ) {
-        if before == after {
+        if before == after || self.tags.is_none() {
             return;
         }
-        let Some(tags) = self.tags.take() else { return };
-        let shapes = (Shape::from_path(before), Shape::from_path(after));
-        let (Some(b), Some(a)) = shapes else {
+        if let (Some(b), Some(a)) =
+            (Shape::from_path(before), Shape::from_path(after))
+        {
+            self.carry(pass, &b, a, None, 1.0 / self.units_per_px);
+        } else {
+            self.tags = None;
             self.record_edits(PassEdits {
                 pass,
                 lost: true,
-                ..PassEdits::default()
+                ..Default::default()
             });
-            return;
-        };
-        if tags.node.len() != b.segs.len() {
-            self.record_edits(PassEdits {
-                pass,
-                lost: true,
-                ..PassEdits::default()
-            });
-            return;
         }
-        let carried = carry(
-            pass,
-            &b,
-            &tags.node,
-            &tags.joint_kind,
-            &a,
-            None,
-            &mut self.next_serial,
-            1.0 / self.units_per_px,
-        );
-        self.tags = Some(ContourTags {
-            joint_kind: carried.joint_kind,
-            is_line: a.is_line,
-            node: carried.node,
-        });
-        self.record_edits(carried.edits);
+    }
+
+    fn carry(
+        &mut self,
+        pass: &'static str,
+        before: &Shape,
+        after: Shape,
+        kinds: Option<&[NodeKind]>,
+        px_per_unit: f64,
+    ) {
+        if let Some(tags) = self.tags.take() {
+            if tags.node.len() != before.segs.len() {
+                self.record_edits(PassEdits {
+                    pass,
+                    lost: true,
+                    ..Default::default()
+                });
+                return;
+            }
+            let (tags, edits) = reconcile_tags(
+                tags,
+                &mut self.next_serial,
+                pass,
+                before,
+                after,
+                kinds,
+                px_per_unit,
+            );
+            self.tags = Some(tags);
+            self.record_edits(edits);
+        }
     }
 
     /// The tags of the path after the last pass, when node identity
@@ -1666,7 +1669,6 @@ mod tests {
             segs,
             is_line: vec![false; 4],
             joint_kind: vec![SplitKind::ExtremumX; 4],
-            node: nodes::selected_nodes(&[SplitKind::ExtremumX; 4]),
         }
     }
 
@@ -1768,7 +1770,12 @@ mod tests {
     fn recording_driver() -> PassDriver {
         let mut driver = PassDriver::unsourced();
         driver.record_structure = true;
-        driver.enter("fit_sections", &circle_cubics());
+        let circle = circle_cubics();
+        driver.enter(
+            "fit_sections",
+            &circle,
+            nodes::selected_nodes(&circle.joint_kind),
+        );
         driver
     }
 
@@ -1779,7 +1786,7 @@ mod tests {
     #[test]
     fn removed_node_is_recorded() {
         let mut driver = recording_driver();
-        let result = driver.fitted(
+        driver.fitted(
             "merge",
             Acceptance::PerSegment,
             circle_cubics(),
@@ -1792,7 +1799,7 @@ mod tests {
                 c
             },
         );
-        assert_eq!(ids(&result.node), [0, 2, 3]);
+        assert_eq!(ids(&driver.tags().unwrap().node), [0, 2, 3]);
         let edits = &driver.structure.passes[0];
         assert_eq!(edits.removed, [NodeKind::ExtremumX]);
         assert!(edits.inserted.is_empty() && edits.moved.is_empty());
@@ -1802,7 +1809,7 @@ mod tests {
     #[test]
     fn moved_node_keeps_its_id() {
         let mut driver = recording_driver();
-        let result = driver.fitted(
+        driver.fitted(
             "nudge_joint",
             Acceptance::PerJoint,
             circle_cubics(),
@@ -1813,8 +1820,11 @@ mod tests {
                 c
             },
         );
-        assert_eq!(ids(&result.node), [0, 1, 2, 3]);
-        assert_eq!(result.node[1].origin, Origin::Moved { by: "nudge_joint" });
+        assert_eq!(ids(&driver.tags().unwrap().node), [0, 1, 2, 3]);
+        assert_eq!(
+            driver.tags().unwrap().node[1].origin,
+            Origin::Moved { by: "nudge_joint" }
+        );
         let edits = &driver.structure.passes[0];
         assert_eq!(edits.moved.len(), 1);
         assert!((edits.moved[0].1 - 1.0).abs() < 1e-9);
@@ -1824,7 +1834,7 @@ mod tests {
     #[test]
     fn inserted_node_gets_a_new_id_and_the_pass_name() {
         let mut driver = recording_driver();
-        let result = driver.fitted(
+        driver.fitted(
             "split",
             Acceptance::PerSegment,
             circle_cubics(),
@@ -1845,10 +1855,37 @@ mod tests {
                 c
             },
         );
-        assert_eq!(ids(&result.node), [0, 1, 2, 4, 3]);
-        assert_eq!(result.node[3].origin, Origin::InsertedBy("split"));
-        assert_eq!(result.node[3].kind, NodeKind::FitterJoint);
+        assert_eq!(ids(&driver.tags().unwrap().node), [0, 1, 2, 4, 3]);
+        assert_eq!(
+            driver.tags().unwrap().node[3].origin,
+            Origin::InsertedBy("split")
+        );
+        assert_eq!(driver.tags().unwrap().node[3].kind, NodeKind::FitterJoint);
         assert_eq!(driver.structure.passes[0].inserted.len(), 1);
+    }
+
+    #[test]
+    fn unchanged_geometry_keeps_nodes_and_records_retyping_once() {
+        let mut driver = recording_driver();
+        let nodes = driver.tags().unwrap().node.clone();
+        let contour = driver.fitted(
+            "retype",
+            Acceptance::PerJoint,
+            circle_cubics(),
+            |mut c| {
+                c.joint_kind[0] = SplitKind::Corner;
+                c
+            },
+        );
+        driver.fitted("unchanged", Acceptance::PerJoint, contour, |c| c);
+        let tags = driver.tags().unwrap();
+        assert_eq!(tags.node, nodes);
+        assert_eq!(tags.joint_kind[0], NodeKind::Corner);
+        assert_eq!(driver.structure.passes.len(), 1);
+        assert_eq!(
+            driver.structure.passes[0].retyped,
+            [(NodeKind::ExtremumX, NodeKind::Corner)]
+        );
     }
 
     #[test]
@@ -1856,7 +1893,11 @@ mod tests {
         let mut driver = PassDriver::unsourced();
         driver.record_structure = true;
         let square = rounded_square([20.0; 4]);
-        driver.enter("fit_sections", &square);
+        driver.enter(
+            "fit_sections",
+            &square,
+            nodes::selected_nodes(&square.joint_kind),
+        );
         driver.fitted("bend", Acceptance::PerSegment, square, |mut c| {
             // The first line becomes a cubic with the same ends.
             let s = c.segs[0];
@@ -1874,10 +1915,8 @@ mod tests {
 
     #[test]
     fn reversed_path_keeps_its_node_ids() {
-        let mut driver = recording_driver();
-        let (path, tags) =
-            super::super::fit::contour_to_bezpath(&circle_cubics());
-        driver.leave(tags);
+        let driver = recording_driver();
+        let path = super::super::fit::contour_to_bezpath(&circle_cubics());
         let reversed = {
             let c = circle_cubics();
             let segs: Vec<[Point; 4]> = c
@@ -1968,7 +2007,7 @@ mod tests {
     #[test]
     fn required_pass_is_kept_and_the_budget_takes_its_deviation() {
         let mut drivers = [driver()];
-        let path = super::super::fit::contour_to_bezpath(&circle_cubics()).0;
+        let path = super::super::fit::contour_to_bezpath(&circle_cubics());
         // A required pass that moves the outline 3 px, more than the fit
         // tolerance.
         let shift = kurbo::Affine::translate((3.0, 0.0));
@@ -2005,7 +2044,7 @@ mod tests {
 
     #[test]
     fn path_and_segment_forms_agree() {
-        let path = super::super::fit::contour_to_bezpath(&circle_cubics()).0;
+        let path = super::super::fit::contour_to_bezpath(&circle_cubics());
         let shape = Shape::from_path(&path).unwrap();
         assert!(shape == Shape::from_fitted(&circle_cubics()));
         assert_eq!(shape.to_path(), path);
@@ -2060,7 +2099,6 @@ mod tests {
             segs,
             is_line,
             joint_kind: vec![SplitKind::Tangent; 8],
-            node: nodes::selected_nodes(&[SplitKind::Tangent; 8]),
         }
     }
 
@@ -2093,7 +2131,6 @@ mod tests {
                     segs: sharp.segs.iter().step_by(2).copied().collect(),
                     is_line: vec![true; 4],
                     joint_kind: vec![SplitKind::Corner; 4],
-                    node: nodes::selected_nodes(&[SplitKind::Corner; 4]),
                 }
             },
         );
@@ -2156,7 +2193,6 @@ mod tests {
                         segs: sharp.segs.iter().step_by(2).copied().collect(),
                         is_line: vec![true; 4],
                         joint_kind: vec![SplitKind::Corner; 4],
-                        node: Vec::new(),
                     }
                 },
             );

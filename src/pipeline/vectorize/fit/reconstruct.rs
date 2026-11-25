@@ -683,7 +683,6 @@ mod tests {
         let contour = super::super::FittedContour {
             is_line: (0..8).map(|i| i % 2 == 0).collect(),
             joint_kind: vec![SplitKind::Corner; 8],
-            node: Vec::new(),
             segs,
         };
         let collapsed = |edge_sigma: f64| {

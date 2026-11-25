@@ -667,9 +667,6 @@ mod tests {
             segs,
             is_line: vec![false; 4],
             joint_kind: vec![SplitKind::ExtremumX; 4],
-            node: crate::pipeline::vectorize::nodes::selected_nodes(
-                &[SplitKind::ExtremumX; 4],
-            ),
         }
     }
 
@@ -703,7 +700,7 @@ mod tests {
         assert!(d.reverse.max < 0.04, "reverse max {}", d.reverse.max);
         assert!(d.forward.mean < d.forward.max + 1e-12);
         // The same cubics in font units measure the same.
-        let path = super::super::fit::contour_to_bezpath(&circle_cubics(r)).0;
+        let path = super::super::fit::contour_to_bezpath(&circle_cubics(r));
         let scaled = kurbo::Affine::scale(2.5) * &path;
         let e = oracle.measure_path(&scaled, 2.5);
         assert!((e.max() - d.max()).abs() < 1e-6);
@@ -742,9 +739,6 @@ mod tests {
             segs,
             is_line: vec![true; 5],
             joint_kind: vec![SplitKind::Corner; 5],
-            node: crate::pipeline::vectorize::nodes::selected_nodes(
-                &[SplitKind::Corner; 5],
-            ),
         };
         let d = oracle.measure_fitted(&cut);
         // The chamfer's farthest point is its midpoint, 15 * sqrt(2) px
@@ -762,7 +756,7 @@ mod tests {
         let mut ledger = ContourLedger::new(&circle_ring(1024, r), 2.0);
         let good = circle_cubics(r);
         ledger.record_fitted("first", &good);
-        let path = super::super::fit::contour_to_bezpath(&good).0;
+        let path = super::super::fit::contour_to_bezpath(&good);
         let moved = kurbo::Affine::translate((4.0, 0.0)) * &path;
         ledger.record_path(
             "second",

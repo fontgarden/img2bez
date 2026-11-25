@@ -140,12 +140,10 @@ pub(super) fn collapse_corner_slivers(
             contour.joint_kind[i]
         });
     }
-    // The pass driver assigns the node records.
     FittedContour {
         segs,
         is_line,
         joint_kind,
-        node: Vec::new(),
     }
 }
 
