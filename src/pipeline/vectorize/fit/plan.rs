@@ -8,9 +8,12 @@ use crate::pipeline::vectorize::subpixel::SubpixelContour;
 use super::corners::{
     count_turn_spikes, detect_corners, detect_round_corner_brackets,
 };
+use super::reconstruct::{
+    GAUSSIAN_SUPPORT_SIGMAS, Rounding, retain_sharp_corners,
+};
 use super::runs::{detect_straight_runs, drop_arc_chain_runs};
 use super::{
-    CURVATURE_SIGMA, ContourPlan, EXTREMUM_PROMINENCE,
+    CORNER_WINDOW, CURVATURE_SIGMA, ContourPlan, EXTREMUM_PROMINENCE,
     EXTREMUM_PROMINENCE_FRAC, EXTREMUM_REFINE_WINDOW, EXTREMUM_SPACING_FRAC,
     EXTREMUM_STANDOFF, INFLECTION_BOUNDARY_MARGIN, INFLECTION_MAX_RADIUS,
     INFLECTION_MIN_SIDE_TURN_DEG, INFLECTION_REACH, INFLECTION_STANDOFF,
@@ -32,6 +35,7 @@ pub(in crate::pipeline::vectorize) fn plan_contour(
     corner_smear: bool,
     soft_source: bool,
     raster: Option<&crate::pipeline::vectorize::refine::RasterTarget>,
+    edge_softness: f64,
 ) -> PlanOutcome {
     let resampled = resample_closed(&contour.points, SAMPLE_SPACING);
     let n = resampled.len();
@@ -62,15 +66,58 @@ pub(in crate::pipeline::vectorize) fn plan_contour(
         smoothed = gaussian_smooth_closed(&resampled, sigma);
         turns = vertex_turns(&smoothed);
     }
-    let corners =
-        detect_corners(&turns, &smoothed, n, corner_deg, sigma, corner_smear);
+    let rounding = Rounding {
+        smooth_sigma: sigma,
+        edge_sigma: edge_softness,
+    };
+    let mut corners = detect_corners(
+        &turns,
+        &smoothed,
+        n,
+        corner_deg,
+        sigma,
+        corner_smear,
+        CORNER_WINDOW,
+    );
+    // The raster spreads the turn of a corner before the smoothing does:
+    // the two Gaussians compose, and their variances add. A second
+    // detection with windows for the combined deviation finds the corners
+    // that a soft raster spread too far for the first one. A tight curve
+    // passes those wider windows too, so each added candidate is measured
+    // on the boundary (`retain_sharp_corners`).
+    let turn_sigma = rounding.turn_sigma();
+    let wide_window = CORNER_WINDOW
+        .max((GAUSSIAN_SUPPORT_SIGMAS * turn_sigma).ceil() as usize);
+    let added: Vec<usize> = detect_corners(
+        &turns,
+        &smoothed,
+        n,
+        corner_deg,
+        turn_sigma,
+        corner_smear,
+        wide_window,
+    )
+    .into_iter()
+    .filter(|&c| {
+        corners.iter().all(|&k| {
+            let d = (c + n - k) % n;
+            d.min(n - d) > wide_window
+        })
+    })
+    .collect();
+    if !added.is_empty() {
+        corners.extend(retain_sharp_corners(
+            added, &corners, &resampled, &rounding, corner_deg,
+        ));
+        corners.sort_unstable();
+    }
     // Soft photographic sources keep their tight ink rounds smooth: the
     // rounding is wear, not a designed vertex.
     let (brackets, rounds) = if soft_source {
         (Vec::new(), Vec::new())
     } else {
         detect_round_corner_brackets(
-            &turns, &smoothed, &corners, n, corner_deg, sigma, raster,
+            &turns, &smoothed, &corners, n, corner_deg, turn_sigma, raster,
         )
     };
     let runs = detect_straight_runs(&smoothed, &turns, &corners, n);
@@ -200,6 +247,8 @@ pub(in crate::pipeline::vectorize) fn plan_contour(
 
     PlanOutcome::Plan(ContourPlan {
         smoothed,
+        boundary: resampled,
+        rounding,
         splits,
         line_sections,
         rounds,
@@ -304,7 +353,7 @@ fn gaussian_smooth_closed(
     sigma: f64,
 ) -> Vec<(f64, f64)> {
     let n = points.len();
-    let radius = (sigma * 3.0).ceil() as i64;
+    let radius = (sigma * GAUSSIAN_SUPPORT_SIGMAS).ceil() as i64;
     let mut kernel = Vec::with_capacity((2 * radius + 1) as usize);
     let mut sum = 0.0;
     for k in -radius..=radius {

@@ -9,11 +9,11 @@ use crate::model::geom::line_seg;
 
 use super::super::nodes::{Node, NodeKind};
 use super::fallback::fit_open_samples;
+use super::reconstruct::{CornerFit, reconstruct_corners};
 use super::{
-    CONSTRAINED_FIT_TOLERANCE_FACTOR, CORNER_AXIS_SNAP_DEG,
-    FREE_DIR_AXIS_SNAP_DEG, FittedContour, SHORT_STRAIGHT_MAX_DEVIATION,
-    SHORT_STRAIGHT_MAX_SAMPLES, SPLIT_SNAP_SAMPLES, Split, SplitKind,
-    chord_deviation_pts,
+    CONSTRAINED_FIT_TOLERANCE_FACTOR, ContourPlan, FREE_DIR_AXIS_SNAP_DEG,
+    FittedContour, SHORT_STRAIGHT_MAX_DEVIATION, SHORT_STRAIGHT_MAX_SAMPLES,
+    SplitKind, chord_deviation_pts,
 };
 
 // ── Stage 4: section fitting ─────────────────────────────────────────
@@ -21,112 +21,133 @@ use super::{
 /// Fit every piece between adjacent splits: straight runs and short
 /// near-straight sections become lines; curved sections try one
 /// constrained cubic, then an inflection-split pair, then
-/// `fit_open_samples` subdivision.
-pub(super) fn fit_sections(
-    smoothed: &[(f64, f64)],
-    splits: &[Split],
-    line_sections: &[(usize, usize)],
-    n: usize,
-    accuracy: f64,
-) -> FittedContour {
+/// `fit_open_samples` subdivision. A corner split takes its position and
+/// tangents from `reconstruct_corners`.
+pub(super) fn fit_sections(plan: &ContourPlan, accuracy: f64) -> FittedContour {
+    let smoothed = &plan.smoothed;
+    let splits = &plan.splits;
+    let n = smoothed.len();
     let ns = splits.len();
+    // The samples of every section, and whether the section is a line.
+    let sections: Vec<(Vec<Point>, bool)> = (0..ns)
+        .map(|si| {
+            let a = splits[si];
+            let b = splits[(si + 1) % ns];
+            let len = {
+                let d = (b.idx + n - a.idx) % n;
+                if d == 0 { n } else { d }
+            };
+            let samples: Vec<Point> = (0..=len)
+                .map(|k| {
+                    let (x, y) = smoothed[(a.idx + k) % n];
+                    Point::new(x, y)
+                })
+                .collect();
+            let line = plan
+                .line_sections
+                .iter()
+                .any(|&(ra, rb)| ra == a.idx && rb == b.idx);
+            // Short straight sections are lines; run detection cannot see
+            // them (the rounding zones leave no clean interior to grow
+            // from).
+            let short_straight = samples.len() <= SHORT_STRAIGHT_MAX_SAMPLES
+                && chord_deviation_pts(&samples)
+                    <= SHORT_STRAIGHT_MAX_DEVIATION;
+            let is_line = line || short_straight || samples.len() < 3;
+            (samples, is_line)
+        })
+        .collect();
+    let is_line_section: Vec<bool> =
+        sections.iter().map(|(_, line)| *line).collect();
+    let corners = reconstruct_corners(plan, splits, &is_line_section);
+    let zone = plan.rounding.smoothed_zone();
+
     let mut segs: Vec<[Point; 4]> = Vec::new();
     let mut is_line: Vec<bool> = Vec::new();
     let mut joint_kind: Vec<SplitKind> = Vec::new();
     // Split `si` is node `si`; joints that the fitter adds get the
-    // numbers after the splits.
+    // numbers after the splits. A reconstructed corner moves its split
+    // and keeps its node.
     let mut node: Vec<Node> = Vec::new();
     let mut serial = ns as u32;
     let mut fitter_joint = || {
         serial += 1;
         Node::inserted(serial - 1, NodeKind::FitterJoint, "fit_sections")
     };
-    for si in 0..ns {
+    for (si, (samples, line)) in sections.iter().enumerate() {
         let a = splits[si];
         let b = splits[(si + 1) % ns];
-        let len = {
-            let d = (b.idx + n - a.idx) % n;
-            if d == 0 { n } else { d }
-        };
-        let samples: Vec<Point> = (0..=len)
-            .map(|k| {
-                let (x, y) = smoothed[(a.idx + k) % n];
-                Point::new(x, y)
-            })
-            .collect();
-        let line = line_sections
-            .iter()
-            .any(|&(ra, rb)| ra == a.idx && rb == b.idx);
-        // Short straight sections are lines; run detection cannot see
-        // them (the rounding zones leave no clean interior to grow from).
-        let short_straight = samples.len() <= SHORT_STRAIGHT_MAX_SAMPLES
-            && chord_deviation_pts(&samples) <= SHORT_STRAIGHT_MAX_DEVIATION;
-        if line || short_straight || samples.len() < 3 {
-            segs.push(line_seg(samples[0], samples[samples.len() - 1]));
+        let (corner_a, corner_b) = (corners[si], corners[(si + 1) % ns]);
+        if *line {
+            let start = corner_a.map_or(samples[0], |c| c.point);
+            let end = corner_b.map_or(samples[samples.len() - 1], |c| c.point);
+            segs.push(line_seg(start, end));
             is_line.push(true);
             joint_kind.push(a.kind);
             node.push(Node::selected(si as u32, a.kind));
+            continue;
+        }
+        let (samples, start_tangent, end_tangent) = section_fit_input(
+            samples,
+            (a.kind, b.kind),
+            (corner_a, corner_b),
+            zone,
+        );
+        let samples = &samples;
+        let tol = accuracy * CONSTRAINED_FIT_TOLERANCE_FACTOR;
+        let (single, err) =
+            constrained_cubic_fit(samples, start_tangent, end_tangent);
+        if err <= tol {
+            segs.push(single);
+            is_line.push(false);
+            joint_kind.push(a.kind);
+            node.push(Node::selected(si as u32, a.kind));
+        } else if let Some((pair, pair_lines)) =
+            fit_split_at_inflection(samples, start_tangent, end_tangent, tol)
+        {
+            // The section spans a curvature-sign change one cubic
+            // can't bridge: split at the inflection like a designer
+            // would; a flank too short for its own cubic is a line.
+            for (k, seg) in pair.iter().enumerate() {
+                segs.push(*seg);
+                is_line.push(pair_lines[k]);
+                joint_kind.push(if k == 0 {
+                    a.kind
+                } else {
+                    SplitKind::FitterJoint
+                });
+                node.push(if k == 0 {
+                    Node::selected(si as u32, a.kind)
+                } else {
+                    fitter_joint()
+                });
+            }
         } else {
-            let start_tangent = constrained_end_tangent(&samples, a.kind, true);
-            let end_tangent = constrained_end_tangent(&samples, b.kind, false);
-            let tol = accuracy * CONSTRAINED_FIT_TOLERANCE_FACTOR;
-            let (single, err) =
-                constrained_cubic_fit(&samples, start_tangent, end_tangent);
-            if err <= tol {
-                segs.push(single);
+            let fitted = fit_open_samples(samples, accuracy);
+            if std::env::var("IMG2BEZ_DEBUG_FIT").is_ok() {
+                eprintln!(
+                    "    section {}..{} ({} samples): \
+                     constrained err {:.2}px -> {} fallback cubics",
+                    a.idx,
+                    b.idx,
+                    samples.len(),
+                    err,
+                    fitted.len(),
+                );
+            }
+            for (k, seg) in fitted.iter().enumerate() {
+                segs.push(*seg);
                 is_line.push(false);
-                joint_kind.push(a.kind);
-                node.push(Node::selected(si as u32, a.kind));
-            } else if let Some((pair, pair_lines)) = fit_split_at_inflection(
-                &samples,
-                start_tangent,
-                end_tangent,
-                tol,
-            ) {
-                // The section spans a curvature-sign change one cubic
-                // can't bridge: split at the inflection like a designer
-                // would; a flank too short for its own cubic is a line.
-                for (k, seg) in pair.iter().enumerate() {
-                    segs.push(*seg);
-                    is_line.push(pair_lines[k]);
-                    joint_kind.push(if k == 0 {
-                        a.kind
-                    } else {
-                        SplitKind::FitterJoint
-                    });
-                    node.push(if k == 0 {
-                        Node::selected(si as u32, a.kind)
-                    } else {
-                        fitter_joint()
-                    });
-                }
-            } else {
-                let fitted = fit_open_samples(&samples, accuracy);
-                if std::env::var("IMG2BEZ_DEBUG_FIT").is_ok() {
-                    eprintln!(
-                        "    section {}..{} ({} samples): \
-                         constrained err {:.2}px -> {} fallback cubics",
-                        a.idx,
-                        b.idx,
-                        samples.len(),
-                        err,
-                        fitted.len(),
-                    );
-                }
-                for (k, seg) in fitted.iter().enumerate() {
-                    segs.push(*seg);
-                    is_line.push(false);
-                    joint_kind.push(if k == 0 {
-                        a.kind
-                    } else {
-                        SplitKind::FitterJoint
-                    });
-                    node.push(if k == 0 {
-                        Node::selected(si as u32, a.kind)
-                    } else {
-                        fitter_joint()
-                    });
-                }
+                joint_kind.push(if k == 0 {
+                    a.kind
+                } else {
+                    SplitKind::FitterJoint
+                });
+                node.push(if k == 0 {
+                    Node::selected(si as u32, a.kind)
+                } else {
+                    fitter_joint()
+                });
             }
         }
     }
@@ -138,11 +159,52 @@ pub(super) fn fit_sections(
     }
 }
 
+/// The samples and the two end tangents that a curved section is fitted
+/// to. `samples` are the smoothed samples from the start split to the end
+/// split, `kinds` the kinds of the two splits, `corners` their
+/// reconstructed corners and `zone` the smoothed rounding zone of the
+/// plan. The start tangent is the travel direction at the start, the end
+/// tangent the backward direction at the end (as `constrained_cubic_fit`
+/// takes them).
+pub(in crate::pipeline::vectorize) fn section_fit_input(
+    samples: &[Point],
+    kinds: (SplitKind, SplitKind),
+    corners: (Option<CornerFit>, Option<CornerFit>),
+    zone: usize,
+) -> (Vec<Point>, Vec2, Vec2) {
+    let last = samples.len() - 1;
+    let start = corners.0.map_or(samples[0], |c| c.point);
+    let end = corners.1.map_or(samples[last], |c| c.point);
+    let leaving = corners.0.and_then(|c| c.leaving);
+    let arriving = corners.1.and_then(|c| c.arriving);
+    // The smoothed samples inside the zone of a reconstructed corner are
+    // on the rounding, not on the section: the fit skips them.
+    let lead = if leaving.is_some() { zone } else { 1 };
+    let trail = if arriving.is_some() { zone } else { 1 };
+    let (lead, trail) = if lead + trail < last {
+        (lead, trail)
+    } else {
+        (1, 1)
+    };
+    let mut fit: Vec<Point> = Vec::with_capacity(samples.len());
+    fit.push(start);
+    if lead + trail <= last {
+        fit.extend_from_slice(&samples[lead..=last - trail]);
+    }
+    fit.push(end);
+    let start_tangent =
+        leaving.unwrap_or_else(|| constrained_end_tangent(&fit, kinds.0, true));
+    let end_tangent = arriving
+        .map_or_else(|| constrained_end_tangent(&fit, kinds.1, false), |d| -d);
+    (fit, start_tangent, end_tangent)
+}
+
 /// Tangent direction at a section end, honoring the split's constraint.
 /// `at_start = true` returns the travel direction at the first sample;
 /// `at_start = false` the BACKWARD direction at the last (matching
-/// `constrained_cubic_fit`'s end_tangent).
-pub(in crate::pipeline::vectorize) fn constrained_end_tangent(
+/// `constrained_cubic_fit`'s end_tangent). The direction of a
+/// reconstructed corner comes from `reconstruct_corners` instead.
+fn constrained_end_tangent(
     samples: &[Point],
     kind: SplitKind,
     at_start: bool,
@@ -165,64 +227,14 @@ pub(in crate::pipeline::vectorize) fn constrained_end_tangent(
         SplitKind::ExtremumX => Vec2::new(0.0, raw.y.signum()), // vertical
         SplitKind::ExtremumY => Vec2::new(raw.x.signum(), 0.0), // horizontal
         _ => {
-            // Free directions (corner/inflection) snap onto an axis
-            // within the band; corners get the tighter band plus the
-            // beyond-zone override (see CORNER_AXIS_SNAP_DEG).
-            let corner = kind == SplitKind::Corner;
-            let band = if corner {
-                CORNER_AXIS_SNAP_DEG
-            } else {
-                FREE_DIR_AXIS_SNAP_DEG
-            };
-            let slope = |deg: f64| deg.to_radians().tan();
-            let near_h = |d: Vec2, deg: f64| {
-                d.x.abs() > d.y.abs() && d.y.abs() <= d.x.abs() * slope(deg)
-            };
-            let near_v = |d: Vec2, deg: f64| {
-                d.y.abs() > d.x.abs() && d.x.abs() <= d.y.abs() * slope(deg)
-            };
-            let beyond = || -> Option<Vec2> {
-                let skip = SPLIT_SNAP_SAMPLES.min(n.saturating_sub(8) / 2);
-                let bw = 6.min(n.saturating_sub(1 + skip));
-                if skip == 0 || bw < 3 {
-                    return None;
-                }
-                let d = if at_start {
-                    samples[skip + bw] - samples[skip]
-                } else {
-                    samples[n - 1 - skip - bw] - samples[n - 1 - skip]
-                };
-                (d.hypot() > 1e-9).then(|| d.normalize())
-            };
-            if corner && std::env::var("IMG2BEZ_DEBUG_TANGENT").is_ok() {
-                eprintln!(
-                    "    corner-tangent at_start={} raw={:.1}° beyond={}",
-                    at_start,
-                    raw.atan2().to_degrees(),
-                    beyond()
-                        .map(|d| format!("{:.1}°", d.atan2().to_degrees()))
-                        .unwrap_or("-".into()),
-                );
-            }
-            if near_h(raw, band) {
+            // Free directions snap onto an axis within the band.
+            let slope = FREE_DIR_AXIS_SNAP_DEG.to_radians().tan();
+            if raw.x.abs() > raw.y.abs() && raw.y.abs() <= raw.x.abs() * slope {
                 Vec2::new(raw.x.signum(), 0.0)
-            } else if near_v(raw, band) {
-                Vec2::new(0.0, raw.y.signum())
-            } else if corner
-                && (near_h(raw, FREE_DIR_AXIS_SNAP_DEG)
-                    || near_v(raw, FREE_DIR_AXIS_SNAP_DEG))
+            } else if raw.y.abs() > raw.x.abs()
+                && raw.x.abs() <= raw.y.abs() * slope
             {
-                // Ambiguous band: defer to the bias-free direction beyond
-                // the rounding zone — near-axis there means the axis was
-                // real, clearly diagonal there means the stroke is.
-                let d = beyond().unwrap_or(raw);
-                if near_h(d, CORNER_AXIS_SNAP_DEG) {
-                    Vec2::new(d.x.signum(), 0.0)
-                } else if near_v(d, CORNER_AXIS_SNAP_DEG) {
-                    Vec2::new(0.0, d.y.signum())
-                } else {
-                    d
-                }
+                Vec2::new(0.0, raw.y.signum())
             } else {
                 raw
             }

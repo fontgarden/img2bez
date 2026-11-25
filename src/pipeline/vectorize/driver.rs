@@ -34,6 +34,25 @@
 //! nearest source piece, and every source point is within its budget of
 //! the outline.
 //!
+//! # Corners
+//!
+//! The raster rounds every sharp corner of the source, so the raw source
+//! boundary is not where the source corner was: it retreats from a corner
+//! that turns by `t` by up to `oracle::corner_retreat(edge softness, t)`,
+//! within the support of the edge kernel around the corner. An outline
+//! with a corner joint is the sharp shape that this rounding came from,
+//! so the budget of the source pieces near a corner joint of the judged
+//! outline is at least
+//!
+//! ```text
+//! section fit tolerance + corner_retreat(edge softness, turn of the joint)
+//! ```
+//!
+//! The rule reads the edge softness that the tracer measured on the image
+//! and the turn of the joint in the outline. It has no list of passes or
+//! corners: a smooth joint has no turn and gets no allowance, and a
+//! boundary with no raster has no softness.
+//!
 //! A pass with [`Acceptance::Required`] makes the outline valid for the
 //! output format (contour direction, grid coordinates). The driver always
 //! accepts it, and the budget takes the deviation of the outline after
@@ -63,11 +82,13 @@ use std::sync::OnceLock;
 
 use kurbo::{BezPath, PathEl, Point};
 
-use super::fit::{FittedContour, Split};
+use super::fit::{FittedContour, GAUSSIAN_SUPPORT_SIGMAS, Split};
 use super::nodes::{
     self, ContourTags, Node, NodeKind, Origin, PassEdits, StructureLedger,
 };
-use super::oracle::{self, ContourLedger, SegmentGrid, SourceOracle};
+use super::oracle::{
+    self, ContourLedger, SegmentGrid, SourceOracle, corner_retreat,
+};
 use crate::model::geom::line_seg;
 
 /// Slack on the budget comparison (px), for the rounding error between
@@ -970,6 +991,8 @@ struct Guard {
     piece_len: Vec<f64>,
     /// The section fit tolerance (px): the lowest budget.
     floor: f64,
+    /// Edge softness of the source raster (px); see the module docs.
+    edge_sigma: f64,
     /// Budget (px) of every source ring piece.
     limit: Vec<f64>,
     /// The budget has not yet taken the deviation of the current outline
@@ -992,6 +1015,7 @@ impl Guard {
             piece_len,
             source,
             floor: fit_tolerance,
+            edge_sigma: 0.0,
             stale: true,
             stats: Vec::new(),
         }
@@ -1040,6 +1064,52 @@ impl Guard {
         }
     }
 
+    /// The budget of every source piece with the corner allowance of
+    /// `shape` (see the module docs).
+    fn limits(&self, shape: &Shape, px_per_unit: f64) -> Vec<f64> {
+        let mut limit = self.limit.clone();
+        if self.edge_sigma <= 0.0 {
+            return limit;
+        }
+        let n = shape.segs.len();
+        // Direction of a segment at one end, from its control polygon.
+        let direction = |seg: &[Point; 4], at_start: bool| {
+            (1..4)
+                .map(|k| {
+                    if at_start {
+                        seg[k] - seg[0]
+                    } else {
+                        seg[3] - seg[3 - k]
+                    }
+                })
+                .find(|d| d.hypot() > COMPARE_EPS)
+        };
+        let kernel = GAUSSIAN_SUPPORT_SIGMAS * self.edge_sigma;
+        for j in 0..n {
+            let (Some(arriving), Some(leaving)) = (
+                direction(&shape.segs[(j + n - 1) % n], false),
+                direction(&shape.segs[j], true),
+            ) else {
+                continue;
+            };
+            let turn = arriving.cross(leaving).atan2(arriving.dot(leaving));
+            let retreat = corner_retreat(self.edge_sigma, turn);
+            let budget = self.floor + retreat;
+            let joint = shape.segs[j][0];
+            let joint =
+                Point::new(joint.x * px_per_unit, joint.y * px_per_unit);
+            // The raster moves the boundary within the kernel support of
+            // the corner, and those pieces are up to `retreat` from it.
+            let reach = kernel + retreat;
+            for (i, piece) in self.source.grid.pieces.iter().enumerate() {
+                if limit[i] < budget && (piece[0] - joint).hypot() <= reach {
+                    limit[i] = budget;
+                }
+            }
+        }
+        limit
+    }
+
     /// The source samples whose distance to the outline can grow when the
     /// changed segments of `before` are replaced: the samples within
     /// their budget of the bounding box of one of those segments.
@@ -1054,6 +1124,7 @@ impl Guard {
             return (0..samples).collect();
         }
         let nb = before.segs.len();
+        let corner_reach = GAUSSIAN_SUPPORT_SIGMAS * self.edge_sigma;
         let mut boxes: Vec<[f64; 4]> = Vec::new();
         let runs = diff
             .runs
@@ -1081,8 +1152,10 @@ impl Guard {
         (0..samples)
             .filter(|&si| {
                 let s = self.source.samples[si as usize][0];
+                // A corner allowance is at most the kernel support.
                 let reach = self.limit
                     [self.source.sample_piece[si as usize] as usize]
+                    .max(self.floor + corner_reach)
                     + COMPARE_EPS;
                 boxes.iter().any(|b| {
                     let dx = (b[0] - s.x).max(s.x - b[2]).max(0.0);
@@ -1102,6 +1175,7 @@ impl Guard {
         px_per_unit: f64,
     ) -> Vec<[bool; 2]> {
         let candidate = Candidate::new(&hybrid.shape, px_per_unit);
+        let limits = self.limits(&hybrid.shape, px_per_unit);
         let mut out = vec![[false; 2]; hybrid.shape.segs.len()];
         // Outline to source: only new segments can leave the budget.
         for (j, &(lo, hi)) in candidate.seg_range.iter().enumerate() {
@@ -1113,7 +1187,7 @@ impl Guard {
                     .source
                     .grid
                     .nearest_indexed(candidate.grid.pieces[pi][0]);
-                if d > self.limit[i] + COMPARE_EPS {
+                if d > limits[i] + COMPARE_EPS {
                     out[j][candidate.half(pi)] = true;
                 }
             }
@@ -1121,8 +1195,7 @@ impl Guard {
         // Source to outline.
         for &si in affected {
             let s = self.source.samples[si as usize][0];
-            let limit =
-                self.limit[self.source.sample_piece[si as usize] as usize];
+            let limit = limits[self.source.sample_piece[si as usize] as usize];
             let (d, pi) = candidate.grid.nearest_indexed(s);
             if d > limit + COMPARE_EPS {
                 out[candidate.piece_seg[pi] as usize][candidate.half(pi)] =
@@ -1263,6 +1336,15 @@ impl PassDriver {
             structure: StructureLedger::default(),
             record_structure: nodes::enabled(),
         }
+    }
+
+    /// Set the edge softness of the source raster (px), which gives the
+    /// corner joints of an outline their allowance (see the module docs).
+    pub(crate) fn with_edge_softness(mut self, edge_sigma: f64) -> Self {
+        if let Some(guard) = self.guard.as_mut() {
+            guard.edge_sigma = edge_sigma.max(0.0);
+        }
+        self
     }
 
     /// A driver without a source boundary: passes run as given.
@@ -1850,6 +1932,7 @@ mod tests {
             false,
             false,
             None,
+            0.0,
             &mut driver,
         );
         let shape = Shape::from_path(&path).unwrap();
@@ -2039,5 +2122,57 @@ mod tests {
             })
             .count();
         assert_eq!(sharp, 3);
+    }
+
+    #[test]
+    fn corner_budget_follows_the_edge_softness() {
+        // The pass of the test above, on the corner with the 30 px round:
+        // the sharp corner is 12.4 px from the source there. A raster
+        // with an edge softness of 2 px moves a right-angle corner by
+        // 1.6 px, so the round is drawn and stays. With a softness of
+        // 16 px the raster moves the corner by 12.8 px, so the source can
+        // be a sharp corner and the pass is accepted.
+        let radii = [2.0, 2.0, 2.0, 30.0];
+        let before = rounded_square(radii);
+        let source: Vec<(f64, f64)> = before
+            .segs
+            .iter()
+            .flat_map(|seg| {
+                let c = kurbo::CubicBez::new(seg[0], seg[1], seg[2], seg[3]);
+                (0..64).map(move |i| {
+                    let p = kurbo::ParamCurve::eval(&c, i as f64 / 64.0);
+                    (p.x, p.y)
+                })
+            })
+            .collect();
+        let reverted = |edge_sigma: f64| {
+            let mut driver =
+                PassDriver::new(&source, 1.0, FIT_TOLERANCE, false)
+                    .with_edge_softness(edge_sigma);
+            driver.fitted(
+                "sharpen",
+                Acceptance::PerSegment,
+                rounded_square(radii),
+                |_| {
+                    let sharp = rounded_square([0.0; 4]);
+                    FittedContour {
+                        segs: sharp.segs.iter().step_by(2).copied().collect(),
+                        is_line: vec![true; 4],
+                        joint_kind: vec![SplitKind::Corner; 4],
+                        node: Vec::new(),
+                    }
+                },
+            );
+            driver
+                .guard
+                .as_ref()
+                .unwrap()
+                .stats
+                .first()
+                .map_or(0, |s| s.reverted)
+        };
+        assert_eq!(reverted(0.0), 1);
+        assert_eq!(reverted(2.0), 1);
+        assert_eq!(reverted(16.0), 0);
     }
 }

@@ -103,17 +103,27 @@ pub(crate) fn trace_subpixel_driven(
 
     let contours = glyph_contours(gray, threshold, config, min_area);
 
-    // Optional raster-loss refinement target (see `refine`).
-    let raster = config
-        .refine_raster
-        .then(|| refine::RasterTarget::new(gray, config.invert, 1.0 / scale));
+    // The coverage field: the source of the edge softness, and the
+    // optional raster-loss refinement target (see `refine`).
+    let raster = refine::RasterTarget::new(gray, config.invert, 1.0 / scale);
+    let edge_softness = raster.edge_softness(&contours);
 
-    fit_contours(&contours, image_height, config, raster.as_ref(), record)
+    fit_contours(
+        &contours,
+        image_height,
+        config,
+        config.refine_raster.then_some(&raster),
+        edge_softness,
+        record,
+    )
 }
 
 /// Fit contours (from any source: image extraction or a signed field)
 /// into bezier paths in neutral em space. `image_height` sets the
-/// px-to-em scale exactly as in [`trace_subpixel_driven`]. Also returns
+/// px-to-em scale exactly as in [`trace_subpixel_driven`].
+/// `edge_softness` is the measured edge softness of the source raster
+/// (px, `refine::RasterTarget::edge_softness`), 0 for contours that are
+/// exact. Also returns
 /// one [`driver::PassDriver`] per path (see [`trace_subpixel_driven`]);
 /// SmoothG2 returns no drivers.
 pub(crate) fn fit_contours(
@@ -121,6 +131,7 @@ pub(crate) fn fit_contours(
     image_height: u32,
     config: &TraceOptions,
     raster: Option<&refine::RasterTarget>,
+    edge_softness: f64,
     record: bool,
 ) -> (Vec<BezPath>, Option<Vec<driver::PassDriver>>) {
     let height = image_height as f64;
@@ -160,7 +171,8 @@ pub(crate) fn fit_contours(
             scale,
             accuracy * fit::CONSTRAINED_FIT_TOLERANCE_FACTOR,
             record,
-        );
+        )
+        .with_edge_softness(edge_softness);
         let mut p = fit::trace_contour_driven(
             c,
             accuracy,
@@ -169,6 +181,7 @@ pub(crate) fn fit_contours(
             config.corner_smear,
             config.soft_source,
             raster,
+            edge_softness,
             &mut driver,
         );
         p.apply_affine(transform);
