@@ -10,7 +10,7 @@ mod even;
 mod fidelity;
 mod inflection;
 mod simplify;
-mod snap;
+pub(crate) mod snap;
 mod straighten;
 
 use kurbo::BezPath;
