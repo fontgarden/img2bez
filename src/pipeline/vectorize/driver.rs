@@ -80,6 +80,7 @@
 //! source boundary: every proposal is accepted there.
 //! `IMG2BEZ_DEBUG_NO_GUARD=1` disables the guard everywhere.
 
+pub(crate) use super::fit::caps::CapPass;
 use std::sync::OnceLock;
 
 use kurbo::{BezPath, PathEl, Point};
@@ -1567,9 +1568,12 @@ impl PassDriver {
         !self.pending_caps.is_empty()
     }
 
-    /// Insert confirmed caps before grid fitting, once straightening can
-    /// no longer turn a real curved flank into a diagonal line.
-    pub(crate) fn cap_proposal(&self, path: &BezPath) -> Option<BezPath> {
+    /// Insert a confirmed cap when its two original flank identities survive.
+    pub(crate) fn cap_proposal(
+        &self,
+        path: &BezPath,
+        pass: CapPass,
+    ) -> Option<BezPath> {
         if self.pending_caps.is_empty() {
             return None;
         }
@@ -1579,7 +1583,6 @@ impl PassDriver {
         if n != tags.node.len() {
             return None;
         }
-        let scale = |p: Point| (p.to_vec2() * self.units_per_px).to_point();
         let mut changed = false;
         // Insert from the end so original node indices remain valid.
         for i in (0..n).rev() {
@@ -1591,23 +1594,38 @@ impl PassDriver {
                 continue;
             };
             let prev = (i + shape.segs.len() - 1) % shape.segs.len();
-            if shape.is_line[i] || shape.is_line[prev] {
-                continue;
-            }
             let neighbors =
                 [tags.node[(i + n - 1) % n].id, tags.node[(i + 1) % n].id];
-            let [a, b] = if neighbors == cap.neighbors {
-                cap.ends
+            let indices = if neighbors == cap.neighbors {
+                [0, 1]
             } else if neighbors == [cap.neighbors[1], cap.neighbors[0]] {
-                [cap.ends[1], cap.ends[0]]
+                [1, 0]
             } else {
                 continue;
             };
-            shape.segs[prev][2] = scale(a.1);
-            shape.segs[i][1] = scale(b.1);
-            shape.segs[prev][3] = scale(a.0);
-            shape.segs[i][0] = scale(b.0);
-            shape.segs.insert(i, line_seg(scale(a.0), scale(b.0)));
+            let Some([(a, ha), (b, hb)]) = cap.correction(
+                pass,
+                indices,
+                &shape.segs,
+                &shape.is_line,
+                i,
+                self.units_per_px,
+            ) else {
+                continue;
+            };
+            if shape.is_line[prev] {
+                shape.segs[prev] = line_seg(shape.segs[prev][0], a);
+            } else {
+                shape.segs[prev][2] = ha;
+                shape.segs[prev][3] = a;
+            }
+            if shape.is_line[i] {
+                shape.segs[i] = line_seg(b, shape.segs[i][3]);
+            } else {
+                shape.segs[i][1] = hb;
+                shape.segs[i][0] = b;
+            }
+            shape.segs.insert(i, line_seg(a, b));
             shape.is_line.insert(i, true);
             changed = true;
         }
@@ -2012,18 +2030,31 @@ mod tests {
         let mut driver = recording_driver();
         let path = super::super::fit::contour_to_bezpath(&circle_cubics());
         let ends = [
-            (Point::new(300., 199.), Point::new(300., 180.)),
-            (Point::new(300., 201.), Point::new(300., 220.)),
+            (Point::new(300., 199.), kurbo::Vec2::new(0., -1.)),
+            (Point::new(300., 201.), kurbo::Vec2::new(0., 1.)),
         ];
         driver.pending_caps.push(super::super::fit::caps::Cap {
             joint: nodes::NodeId(0),
             neighbors: [nodes::NodeId(3), nodes::NodeId(1)],
+            curve_handles: Some([
+                Point::new(300., 180.),
+                Point::new(300., 220.),
+            ]),
+            raster: super::super::refine::RasterTarget::new(
+                &image::GrayImage::new(1, 1),
+                false,
+                1.,
+            ),
             ends,
         });
-        let forward = driver.cap_proposal(&path).expect("forward cap");
+        let forward = driver
+            .cap_proposal(&path, CapPass::Curved)
+            .expect("forward cap");
         let mut reversed = path.reverse_subpaths();
         driver.path("reverse", Acceptance::Required, &path, &mut reversed);
-        let reverse = driver.cap_proposal(&reversed).expect("reversed cap");
+        let reverse = driver
+            .cap_proposal(&reversed, CapPass::Curved)
+            .expect("reversed cap");
         for (proposal, start, end) in [
             (forward, ends[0].0, ends[1].0),
             (reverse, ends[1].0, ends[0].0),
@@ -2033,7 +2064,95 @@ mod tests {
             assert_eq!(shape.segs[0], line_seg(start, end));
         }
         driver.pending_caps[0].neighbors[0] = nodes::NodeId(10);
-        assert!(driver.cap_proposal(&reversed).is_none());
+        assert!(driver.cap_proposal(&reversed, CapPass::Curved).is_none());
+    }
+
+    #[test]
+    fn mixed_cap_keeps_its_straight_flank_in_both_windings() {
+        use super::super::refine::RasterTarget;
+        use kurbo::{Shape as _, Vec2};
+
+        let p = Point::new;
+        let (left, right, joint) = (p(6., 4.), p(27., 4.), p(16., 25.));
+        let (a, b) = (p(14.25, 25.), p(17.25, 25.));
+        let (c1, c2) = (p(20., 20.), p(27., 15.));
+        let contour = FittedContour {
+            segs: vec![
+                [joint, c1, c2, right],
+                line_seg(right, left),
+                line_seg(left, joint),
+            ],
+            is_line: vec![false, true, true],
+            joint_kind: vec![SplitKind::Corner; 3],
+        };
+        let path = super::super::fit::contour_to_bezpath(&contour);
+        let mut source = BezPath::new();
+        source.move_to(a);
+        source.line_to(b);
+        source.curve_to(c1, c2, right);
+        source.line_to(left);
+        source.close_path();
+        let img = image::GrayImage::from_fn(34, 32, |x, y| {
+            let mut ink = 0;
+            for iy in 0..4 {
+                for ix in 0..4 {
+                    let point = p(
+                        x as f64 + (ix as f64 + 0.5) / 4.,
+                        32. - y as f64 - (iy as f64 + 0.5) / 4.,
+                    );
+                    ink += u32::from(source.winding(point) != 0);
+                }
+            }
+            image::Luma([255 - (255 * ink / 16) as u8])
+        });
+        let mut driver = PassDriver::unsourced();
+        driver.enter(
+            "fit_sections",
+            &contour,
+            nodes::selected_nodes(&contour.joint_kind),
+        );
+        driver.pending_caps.push(super::super::fit::caps::Cap {
+            joint: nodes::NodeId(0),
+            neighbors: [nodes::NodeId(2), nodes::NodeId(1)],
+            curve_handles: None,
+            raster: RasterTarget::new(&img, false, 1.),
+            ends: [(a, (left - a).normalize()), (b, (c1 - b).normalize())],
+        });
+        assert!(driver.cap_proposal(&path, CapPass::Curved).is_none());
+        let mixed = |grid, structure_grid| CapPass::Mixed {
+            grid,
+            structure_grid,
+        };
+        // Both cap endpoints round to the same coarse-grid point.
+        assert!(driver.cap_proposal(&path, mixed(16., 0.)).is_none());
+        for (pass, ends) in [
+            (mixed(0., 0.), [a, b]),
+            (mixed(1., 0.), [p(14., 25.), p(17., 25.)]),
+            (mixed(0.25, 1.), [p(14., 25.), p(17., 25.)]),
+        ] {
+            let result = driver.cap_proposal(&path, pass).unwrap();
+            let shape = Shape::from_path(&result).unwrap();
+            assert_eq!(shape.segs[0], line_seg(ends[0], ends[1]));
+            assert_eq!(shape.segs[3], line_seg(left, ends[0]));
+            assert_eq!(shape.segs[1][2], c2);
+            assert_eq!(shape.segs[2], line_seg(right, left));
+        }
+        let mut reversed = path.reverse_subpaths();
+        driver.path("reverse", Acceptance::Required, &path, &mut reversed);
+        let result = driver.cap_proposal(&reversed, mixed(0., 0.)).unwrap();
+        let shape = Shape::from_path(&result).unwrap();
+        assert_eq!(shape.segs[0], line_seg(b, a));
+        assert_eq!(shape.segs[1], line_seg(a, left));
+
+        // A short line between the cap and a nearby corner cannot explain
+        // the three rows of flank evidence, even with identical cap pixels.
+        let mut short = Shape::from_path(&reversed).unwrap();
+        short.segs[0] = line_seg(joint, a + Vec2::new(-0.5, -1.));
+        assert!(
+            driver
+                .cap_proposal(&short.to_path(), mixed(0., 0.))
+                .is_none()
+        );
     }
 
     #[test]

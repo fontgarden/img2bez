@@ -30,14 +30,28 @@ pub fn to_grid(path: &BezPath, grid: f64) -> BezPath {
 /// before trusting the structure/correction split (see
 /// `TraceOptions::structure_grid`).
 pub fn to_two_tier_grid(path: &BezPath, fine: f64, structure: f64) -> BezPath {
-    to_grid_with(path, fine, move |v| {
-        let s = (v / structure).round() * structure; // nearest structure line
-        if (v - s).abs() <= fine {
-            s // structural: on the coarse grid
-        } else {
-            (v / fine).round() * fine // correction: on the fine grid, off structure
+    to_grid_with(path, fine, |v| grid_coordinate(v, fine, structure))
+}
+
+fn grid_coordinate(v: f64, fine: f64, structure: f64) -> f64 {
+    if structure > fine {
+        let coarse = (v / structure).round() * structure;
+        if (v - coarse).abs() <= fine {
+            return coarse;
         }
-    })
+    }
+    (v / fine).round() * fine
+}
+
+/// Grid coordinates for an anchor reconstructed after outline cleanup.
+pub(crate) fn grid_point(p: Point, fine: f64, structure: f64) -> Point {
+    if fine <= 0. {
+        return p;
+    }
+    Point::new(
+        grid_coordinate(p.x, fine, structure),
+        grid_coordinate(p.y, fine, structure),
+    )
 }
 
 /// A line whose endpoints differ by less than this fraction of one grid

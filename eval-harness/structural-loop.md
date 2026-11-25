@@ -369,3 +369,35 @@ counter was gained or lost.
 The mean vertical error measured across C's source cap, with the traces
 aligned to the left ink edge, falls from 1.18 to 0.00 input pixels at 350 px
 and from 0.99 to 0.21 at 500 px. Both neighboring cubics survive.
+
+### Moving the terminal across the pixel grid
+
+At one raster placement either side of Recursive Sans Casual A's C terminal
+can be fitted as a cubic. Moving the same drawing by a fraction of a pixel can
+make one side straight, either during fitting or during cleanup. The previous
+cap correction required a pair of cubics. At 500 px the coverage test found
+the terminal in all 16 quarter-pixel placements, yet only seven traces kept it.
+
+For a line meeting a cubic, the correction now measures the line and cubic
+that survive cleanup. It checks coverage along the length of the line and
+uses the cap endpoints on the requested output grid. A short return that
+doesn't extend through the rows used to measure the flank is excluded.
+The original two-cubic correction still runs before grid snapping.
+
+| Recursive C placements recovered | 350 px, before → after | 500 px, before → after |
+| --- | ---: | ---: |
+| 4 × 4 quarter-pixel grid | 1 → 11 of 16 | 7 → 16 of 16 |
+| 4 × 4 grid offset by one eighth of a pixel on each axis | 3 → 16 of 16 | 10 → 12 of 16 |
+
+On the quarter-pixel grid, the five remaining misses at 350 px are ambiguous
+under the flat-versus-round pixel test. Across both phase grids, none of 288
+matched rounded C tips acquired a flat. On the quarter-pixel grid, Recursive
+S improved from 1 to 12 of 16 at 350 px and from 9 to 15 at 500 px. Recursive
+R kept its previous results.
+
+The separate fixed-placement corpus replay against `2b6b1b8` covered 858
+cases. Two traced GLIFs changed. At 350 px Recursive S gained 0.168
+percentage points of nonzero silhouette IoU. At 500 px Newsreader 72pt Italic
+e lost 0.017 percentage points. Its roughly 11-unit, slightly tilted source
+edge was recovered as a 12-unit horizontal edge. No case gained or lost a component or counter.
+All 286 traces at 700 px were byte-identical.

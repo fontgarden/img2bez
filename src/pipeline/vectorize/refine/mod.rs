@@ -59,9 +59,11 @@ const HANDLE_REACH_MAX: f64 = 0.9;
 
 /// The source image as an ink-coverage field, sampled in the same y-up
 /// pixel space the contours live in.
+#[derive(Clone)]
 pub(crate) struct RasterTarget {
-    /// Row-major (y-down) coverage in [0, 1]; 1 = full ink.
-    cov: Vec<f32>,
+    /// Row-major (y-down) coverage in [0, 1]; 1 = full ink. Pending cap
+    /// proposals share these pixels until cleanup has resolved their flanks.
+    cov: std::sync::Arc<Vec<f32>>,
     w: usize,
     h: usize,
     /// Pixels per font unit (image height / em height); font-unit size
@@ -87,7 +89,7 @@ impl RasterTarget {
             })
             .collect();
         Self {
-            cov,
+            cov: std::sync::Arc::new(cov),
             w: w as usize,
             h: h as usize,
             px_per_unit: px_per_unit.max(1e-6),
@@ -180,7 +182,7 @@ pub(super) fn refine_contour(
         return contour;
     }
     let debug = std::env::var("IMG2BEZ_DEBUG_FIT").is_ok();
-    let ink_left = match ink_is_left(rt, &contour) {
+    let ink_left = match ink_is_left(rt, &contour.segs) {
         Some(side) => side,
         None => return contour, // boundary band carries no usable gradient
     };
@@ -289,10 +291,10 @@ fn ray_intersection(a: Point, da: Vec2, b: Point, db: Vec2) -> Option<Point> {
 
 /// Which side of the travel direction the ink is on (sampled both sides
 /// of the initial outline); None when indistinguishable.
-fn ink_is_left(rt: &RasterTarget, contour: &FittedContour) -> Option<bool> {
+fn ink_is_left(rt: &RasterTarget, segments: &[[Point; 4]]) -> Option<bool> {
     let mut left = 0.0;
     let mut right = 0.0;
-    for seg in &contour.segs {
+    for seg in segments {
         for k in 1..4 {
             let t = k as f64 * 0.25;
             let p = cubic_pt(seg, t);
@@ -319,14 +321,16 @@ fn all_polylines(contour: &FittedContour) -> Vec<Vec<Point>> {
         .segs
         .iter()
         .zip(&contour.is_line)
-        .map(|(seg, &line)| {
-            if line {
-                vec![seg[0], seg[3]]
-            } else {
-                sample_cubic(seg)
-            }
-        })
+        .map(|(s, &line)| segment_polyline(s, line))
         .collect()
+}
+
+fn segment_polyline(seg: &[Point; 4], line: bool) -> Vec<Point> {
+    if line {
+        vec![seg[0], seg[3]]
+    } else {
+        sample_cubic(seg)
+    }
 }
 
 fn cubic_pt(seg: &[Point; 4], t: f64) -> Point {
@@ -608,25 +612,49 @@ fn band_loss(band: &[BandPt], candidate: &[Point], ink_left: bool) -> f64 {
 /// Score both flanks of a proposed cap against the original pixel band.
 /// Only their corner-side handles may move, toward the measured tangents.
 pub(super) fn cap_handles(
-    contour: &FittedContour,
+    segments: &[[Point; 4]],
+    lines: &[bool],
     prev: usize,
     i: usize,
     ends: [(Point, Vec2); 2],
     rt: &RasterTarget,
 ) -> Option<[Point; 2]> {
-    let ink_left = ink_is_left(rt, contour)?;
-    let polys = all_polylines(contour);
+    let ink_left = ink_is_left(rt, segments)?;
+    let polys: Vec<_> = segments
+        .iter()
+        .zip(lines)
+        .map(|(s, &line)| segment_polyline(s, line))
+        .collect();
     let fixed = polys
         .iter()
         .enumerate()
         .filter_map(|(j, p)| (j != prev && j != i).then_some(p))
         .collect::<Vec<_>>();
     let old = [&polys[prev][..], &polys[i][..]].concat();
-    let band = collect_band(rt, &old, &fixed);
+    // The loss-band prefilter stamps around vertices. A line can span many
+    // pixels with only two vertices; cover its interior as well as its ends.
+    let mut samples = Vec::new();
+    if lines[prev] || lines[i] {
+        for pair in old.windows(2) {
+            let count = (pair[0].distance(pair[1]) / (2. * BAND_RADIUS)).ceil()
+                as usize;
+            samples.extend(
+                (0..count)
+                    .map(|j| pair[0].lerp(pair[1], j as f64 / count as f64)),
+            );
+        }
+        samples.push(*old.last()?);
+    }
+    let band = collect_band(
+        rt,
+        if samples.is_empty() { &old } else { &samples },
+        &fixed,
+    );
+
     let base = band_loss(&band, &old, ink_left);
     let [(a, fa), (b, fb)] = ends;
-    let mut left = contour.segs[prev];
-    let mut right = contour.segs[i];
+    let mut left = segments[prev];
+    let mut right = segments[i];
     let old_a = left[2];
     let old_b = right[1];
     let joint = right[0];
@@ -646,12 +674,20 @@ pub(super) fn cap_handles(
         let mut r = right;
         l[2] = old_a + da * ta;
         r[1] = old_b + db * tb;
-        let mut pts = sample_cubic(&l);
-        pts.extend(sample_cubic(&r));
+        let mut pts = segment_polyline(&l, lines[prev]);
+        pts.extend(segment_polyline(&r, lines[i]));
         band_loss(&band, &pts, ink_left)
     };
-    let ta = golden_min(|t| score(t, 0.), 0., 1.);
-    let tb = golden_min(|t| score(ta, t), 0., 1.);
+    let ta = if lines[prev] {
+        0.
+    } else {
+        golden_min(|t| score(t, 0.), 0., 1.)
+    };
+    let tb = if lines[i] {
+        0.
+    } else {
+        golden_min(|t| score(ta, t), 0., 1.)
+    };
     (score(ta, tb) < base).then_some([old_a + da * ta, old_b + db * tb])
 }
 
@@ -917,7 +953,7 @@ mod tests {
         let img = notch_image(64, 96, 3.0, 3.0);
         let rt = RasterTarget::new(&img, false, 1.0);
         let c = notch_contour(57.7, 6.3, Point::new(32.0, 21.0));
-        let ink_left = ink_is_left(&rt, &c).unwrap();
+        let ink_left = ink_is_left(&rt, &c.segs).unwrap();
         let out = junction_flats(c, &rt, ink_left, false);
         assert_eq!(out.segs.len(), 8, "the vertex should become a flat");
         let flat = (0..8)
@@ -949,7 +985,7 @@ mod tests {
         let img = notch_image(64, 96, 0.0, 3.0);
         let rt = RasterTarget::new(&img, false, 1.0);
         let c = notch_contour(54.7, 9.3, Point::new(32.0, 20.3));
-        let ink_left = ink_is_left(&rt, &c).unwrap();
+        let ink_left = ink_is_left(&rt, &c.segs).unwrap();
         let out = junction_flats(c, &rt, ink_left, false);
         assert_eq!(out.segs.len(), 7, "a sharp tip must stay a single vertex");
     }

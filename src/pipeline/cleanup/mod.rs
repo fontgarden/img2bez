@@ -16,7 +16,9 @@ mod straighten;
 use kurbo::BezPath;
 
 use crate::model::config::TraceOptions;
-use crate::pipeline::vectorize::driver::{self, Acceptance, PassDriver};
+use crate::pipeline::vectorize::driver::{
+    self, Acceptance, CapPass, PassDriver,
+};
 
 /// Max angle (degrees) from exact H/V before a handle is snapped; catches
 /// residual off-axis handles introduced by grid snapping.
@@ -106,22 +108,28 @@ pub(crate) fn process(
         },
     );
 
-    if let Some(per_contour) = drivers.as_deref_mut()
-        && per_contour.iter().any(|d| d.has_pending_caps())
-    {
+    let recover_caps = |drivers: Option<&mut [PassDriver]>,
+                        paths: Vec<BezPath>,
+                        pass: CapPass| {
+        let Some(per_contour) =
+            drivers.filter(|ds| ds.iter().any(PassDriver::has_pending_caps))
+        else {
+            return paths;
+        };
         let proposals = per_contour
             .iter()
-            .zip(&result)
-            .map(|(d, p)| d.cap_proposal(p).unwrap_or_else(|| p.clone()))
+            .zip(&paths)
+            .map(|(d, p)| d.cap_proposal(p, pass).unwrap_or_else(|| p.clone()))
             .collect();
-        result = driver::run_paths(
+        driver::run_paths(
             Some(per_contour),
-            "recover_short_caps",
+            pass.name(),
             Acceptance::PerSegment,
-            &result,
+            &paths,
             |paths| constrain(paths, proposals),
-        );
-    }
+        )
+    };
+    result = recover_caps(drivers.as_deref_mut(), result, CapPass::Curved);
 
     if config.grid > 0 {
         let grid = config.grid as f64;
@@ -226,7 +234,7 @@ pub(crate) fn process(
         },
     );
 
-    // Last geometric pass: clamp handles the stages above pushed outside
+    // Clamp handles the stages above pushed outside
     // their magic triangle (H/V snap and inflection anchoring rotate handle
     // directions).
     result = driver::run_paths(
@@ -235,6 +243,15 @@ pub(crate) fn process(
         Acceptance::PerSegment,
         &result,
         |paths| constrain(paths, paths.iter().map(even::cap_handles).collect()),
+    );
+
+    result = recover_caps(
+        drivers.as_deref_mut(),
+        result,
+        CapPass::Mixed {
+            grid: config.grid as f64,
+            structure_grid: config.structure_grid as f64,
+        },
     );
 
     if config.grid > 0 {

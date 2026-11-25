@@ -26,11 +26,97 @@ impl Flank {
 
 /// Pixel-space correction to a fitted corner. The two neighboring anchors
 /// identify the flanks after winding normalization and simplification.
-/// Each end stores the new anchor and its adjacent cubic control point.
+/// Each end stores a measured anchor and the inward flank direction.
 pub(in crate::pipeline::vectorize) struct Cap {
     pub(in crate::pipeline::vectorize) joint: NodeId,
     pub(in crate::pipeline::vectorize) neighbors: [NodeId; 2],
-    pub(in crate::pipeline::vectorize) ends: [(Point, Point); 2],
+    pub(in crate::pipeline::vectorize) curve_handles: Option<[Point; 2]>,
+    pub(in crate::pipeline::vectorize) raster: RasterTarget,
+    pub(in crate::pipeline::vectorize) ends: [(Point, Vec2); 2],
+}
+
+/// The two-curve fit precedes grid fitting. A mixed flank is scored after
+/// cleanup so a correction at the tip cannot move a remote curve handle.
+#[derive(Clone, Copy)]
+pub(crate) enum CapPass {
+    Curved,
+    Mixed { grid: f64, structure_grid: f64 },
+}
+
+impl CapPass {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Curved => "recover_short_caps",
+            Self::Mixed { .. } => "recover_mixed_caps",
+        }
+    }
+}
+
+impl Cap {
+    /// Font-space anchors and corner-side handles for the surviving flanks.
+    pub(in crate::pipeline::vectorize) fn correction(
+        &self,
+        pass: CapPass,
+        order: [usize; 2],
+        segments: &[[Point; 4]],
+        lines: &[bool],
+        i: usize,
+        units_per_px: f64,
+    ) -> Option<[(Point, Point); 2]> {
+        let prev = (i + segments.len() - 1) % segments.len();
+        let scale = |p: Point| (p.to_vec2() * units_per_px).to_point();
+        let mut ends = order.map(|j| self.ends[j]);
+        let handles = match pass {
+            CapPass::Curved if !lines[prev] && !lines[i] => {
+                let handles = self.curve_handles?;
+                order.map(|j| handles[j])
+            }
+            CapPass::Mixed {
+                grid,
+                structure_grid,
+            } if lines[i] != lines[prev] => {
+                let pixel = |p: Point| (p.to_vec2() / units_per_px).to_point();
+                let direction = ends[1].0 - ends[0].0;
+                for (anchor, _) in &mut ends {
+                    *anchor =
+                        pixel(crate::pipeline::cleanup::snap::grid_point(
+                            scale(*anchor),
+                            grid,
+                            structure_grid,
+                        ));
+                }
+                if (ends[1].0 - ends[0].0).dot(direction) <= 0. {
+                    return None;
+                }
+                let segments: Vec<_> =
+                    segments.iter().map(|s| s.map(pixel)).collect();
+                let normal = Vec2::new(-direction.y, direction.x).normalize();
+                let ((end, tangent), far) = if lines[prev] {
+                    (ends[0], segments[prev][0])
+                } else {
+                    (ends[1], segments[i][3])
+                };
+                // Require the straight flank to continue inward through the
+                // three interior rows that support the coverage measurement.
+                if (far - end).dot(normal) * tangent.dot(normal).signum() < 3. {
+                    return None;
+                }
+                crate::pipeline::vectorize::refine::cap_handles(
+                    &segments,
+                    lines,
+                    prev,
+                    i,
+                    ends,
+                    &self.raster,
+                )?
+            }
+            _ => return None,
+        };
+        Some([
+            (scale(ends[0].0), scale(handles[0])),
+            (scale(ends[1].0), scale(handles[1])),
+        ])
+    }
 }
 
 pub(super) fn detect(
@@ -41,12 +127,15 @@ pub(super) fn detect(
 ) -> Vec<Cap> {
     let mut caps = Vec::new();
     for (serial, split) in plan.splits.iter().enumerate() {
-        if split.kind != SplitKind::Corner
-            || plan
-                .line_sections
-                .iter()
-                .any(|&(a, b)| a == split.idx || b == split.idx)
-        {
+        if split.kind != SplitKind::Corner {
+            continue;
+        }
+        let joint_id = NodeId(serial as u32);
+        let Some(i) = tags.node.iter().position(|n| n.id == joint_id) else {
+            continue;
+        };
+        let prev = (i + contour.segs.len() - 1) % contour.segs.len();
+        if contour.is_line[prev] && contour.is_line[i] {
             continue;
         }
         let Some(ends @ [(a, flank_a), (b, flank_b)]) =
@@ -54,29 +143,35 @@ pub(super) fn detect(
         else {
             continue;
         };
-        let joint_id = NodeId(serial as u32);
-        let Some(i) = tags.node.iter().position(|n| n.id == joint_id) else {
-            continue;
-        };
-        let prev = (i + contour.segs.len() - 1) % contour.segs.len();
         let joint = contour.segs[i][0];
         let control_a = contour.segs[prev][2];
         let control_b = contour.segs[i][1];
         // Keep both flank identities and their traversal direction. The
         // cap can move a tip by at most three source pixels.
-        if contour.is_line[prev]
-            || contour.is_line[i]
-            || a.distance(joint).max(b.distance(joint)) > 3.
+        if a.distance(joint).max(b.distance(joint)) > 3.
             || (control_a - joint).dot(flank_a) <= 0.
             || (control_b - joint).dot(flank_b) <= 0.
             || (control_a - control_b).dot(a - b) <= 0.
         {
             continue;
         }
-        let Some([ha, hb]) = crate::pipeline::vectorize::refine::cap_handles(
-            contour, prev, i, ends, raster,
-        ) else {
-            continue;
+        let curve_handles = if !contour.is_line[prev]
+            && !contour.is_line[i]
+            && !plan
+                .line_sections
+                .iter()
+                .any(|&(a, b)| a == split.idx || b == split.idx)
+        {
+            crate::pipeline::vectorize::refine::cap_handles(
+                &contour.segs,
+                &contour.is_line,
+                prev,
+                i,
+                ends,
+                raster,
+            )
+        } else {
+            None
         };
         caps.push(Cap {
             joint: joint_id,
@@ -84,7 +179,9 @@ pub(super) fn detect(
                 tags.node[prev].id,
                 tags.node[(i + 1) % tags.node.len()].id,
             ],
-            ends: [(a, ha), (b, hb)],
+            curve_handles,
+            raster: raster.clone(),
+            ends,
         });
     }
     caps
