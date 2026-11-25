@@ -22,7 +22,7 @@ from structural_report import (
 HARNESS = Path(__file__).resolve().parent
 ROOT = HARNESS.parent
 COLUMNS = (
-    "repo", "family", "glyph", "split", "status", "score", "raster_iou", "contours",
+    "repo", "font_id", "family", "glyph", "split", "status", "score", "raster_iou", "contours",
     "oncurves", "segments", "line_mix", "hv", "ref_oncurves_matched",
     "traced_unmatched", "mean_ref_distance",
 )
@@ -35,7 +35,12 @@ def export_ufo(font, repo_root, dest):
     ])
     with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
         tar.extractall(dest, filter="data")
-    return dest / font["ufo"]
+    ufo = dest / font["ufo"]
+    # Kerning and groups are unused for isolated glyphs. Some source UFOs
+    # store them in forms the renderer cannot parse.
+    for filename in ("kerning.plist", "groups.plist"):
+        (ufo / filename).unlink(missing_ok=True)
+    return ufo
 
 
 def score_case(binary, renderer, extra, ufo, name, height, directory):
@@ -84,6 +89,9 @@ def score_case(binary, renderer, extra, ufo, name, height, directory):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=ROOT / "target/release/img2bez")
+    parser.add_argument("--renderer", type=Path,
+                        default=HARNESS / "render-glyph/target/release/render-glyph")
+    parser.add_argument("--manifest", type=Path, default=HARNESS / "font_corpus.json")
     parser.add_argument("--repo-root", type=Path, default=ROOT.parent,
                         help="Directory containing the font repository checkouts")
     parser.add_argument("--out", type=Path, required=True, help="New output directory")
@@ -97,8 +105,11 @@ def main():
     if any(arg.split("=")[0] in fixed or arg.startswith(("-i", "-o", "-n")) for arg in extra):
         parser.error("Input, output, glyph, format and coordinate mapping are set by the corpus")
     binary = args.binary.resolve()
-    renderer = HARNESS / "render-glyph/target/release/render-glyph"
-    manifest = json.loads((HARNESS / "font_corpus.json").read_text())
+    renderer = args.renderer.resolve()
+    manifest = json.loads(args.manifest.read_text())
+    font_ids = [font.get("id", font["repo"]) for font in manifest["fonts"]]
+    if len(set(font_ids)) != len(font_ids):
+        parser.error("Each font must have a unique id")
     metadata = {"corpus": manifest, "split": args.split, "options": extra,
                 "binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
                 "renderer_sha256": hashlib.sha256(renderer.read_bytes()).hexdigest()}
@@ -106,16 +117,18 @@ def main():
     (args.out / "run.json").write_text(json.dumps(metadata, indent=2) + "\n")
     rows = []
     with tempfile.TemporaryDirectory() as tmp:
-        for font in manifest["fonts"]:
-            ufo = export_ufo(font, args.repo_root, Path(tmp) / font["repo"])
+        for font, font_id in zip(manifest["fonts"], font_ids):
+            ufo = export_ufo(font, args.repo_root, Path(tmp) / font_id)
             for split, names in manifest["splits"].items():
                 if args.split not in ("all", split):
                     continue
                 for name in font.get("split_overrides", {}).get(split, names):
-                    case = args.out / font["repo"] / glyph_log_name(name)
+                    case = args.out / font_id / glyph_log_name(name)
                     print(f"{font['family']} {name}", flush=True)
                     stats = score_case(binary, renderer, extra, ufo, name, manifest["height"], case)
-                    rows.append(stats | {"repo": font["repo"], "family": font["family"], "split": split})
+                    rows.append(stats | {
+                        "repo": font["repo"], "font_id": font_id, "family": font["family"], "split": split,
+                    })
     with (args.out / "results.tsv").open("w", newline="") as output:
         writer = csv.DictWriter(output, COLUMNS, delimiter="\t", extrasaction="ignore", lineterminator="\n")
         writer.writeheader()

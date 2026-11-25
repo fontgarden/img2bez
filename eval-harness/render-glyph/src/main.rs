@@ -105,12 +105,8 @@ fn main() {
     }
 
     // Tight bounds (curve extrema included), matching ufoLib2 getBounds().
-    let (min_x, min_y, max_y) = if path.elements().is_empty() {
-        (0.0, descender, ascender)
-    } else {
-        let b = path.bounding_box();
-        (b.x0, b.y0, b.y1)
-    };
+    let bounds = (!path.elements().is_empty()).then(|| path.bounding_box());
+    let (min_y, max_y) = bounds.map_or((descender, ascender), |b| (b.y0, b.y1));
 
     // Glyphs that overshoot the font's vertical metrics (round capitals when
     // the ascender equals the cap height) extend the canvas by whole pixel
@@ -130,11 +126,10 @@ fn main() {
     let descender = descender - rows_below / scale;
     let total_height = total_height + (rows_above + rows_below) / scale;
 
-    // Negative-LSB glyphs (j, f, ...) extend left of x=0; widen the canvas and
-    // shift the drawing right so the whole glyph is visible.
-    let x_shift_font = (-min_x).max(0.0);
-    let px_x_offset = (x_shift_font * scale + 0.5) as i64;
-    let px_width = (((advance_width * scale) as i64) + px_x_offset).max(1) as u32;
+    let (x_shift_font, px_width) = match bounds {
+        Some(b) => horizontal_canvas(b.x0, b.x1, advance_width, scale),
+        None => (0.0, (advance_width * scale).max(1.0) as u32),
+    };
     let px_height = args.height + (rows_above + rows_below) as u32;
 
     let mut pixmap = Pixmap::new(px_width, px_height)
@@ -212,4 +207,35 @@ fn main() {
     println!("px_height={px_height}");
     println!("px_width={px_width}");
     println!("x_shift_font={x_shift_font}");
+}
+
+// Leave white pixels outside both ink edges so an overhanging terminal
+// has the same neighborhood as a terminal inside the advance.
+fn horizontal_canvas(
+    min_x: f64,
+    max_x: f64,
+    advance: f64,
+    scale: f64,
+) -> (f64, u32) {
+    const MARGIN: f64 = 4.0;
+    let shift_px = (MARGIN - min_x * scale).max(0.0);
+    let ink_width = (shift_px + max_x * scale + MARGIN).ceil();
+    let advance_width = (shift_px + advance * scale).floor();
+    (
+        shift_px / scale,
+        ink_width.max(advance_width).max(1.0) as u32,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn horizontal_canvas_includes_ink_beyond_both_sidebearings() {
+        assert_eq!(horizontal_canvas(20.0, 580.0, 619.0, 0.75), (0.0, 464));
+        let (shift, width) = horizontal_canvas(-10.0, 622.0, 619.0, 0.75);
+        assert!(((-10.0 + shift) * 0.75 - 4.0).abs() < 1e-12);
+        assert!(width as f64 - (622.0 + shift) * 0.75 >= 4.0);
+    }
 }

@@ -104,7 +104,8 @@ def load_report(path: Path) -> dict[str, dict[str, str]]:
     for row in rows:
         if row.get("status", "ok") != "ok":
             continue
-        key = f"{row['repo']}/{row['glyph']}" if "repo" in row else row["glyph"]
+        font_id = row.get("font_id") or row.get("repo")
+        key = f"{font_id}/{row['glyph']}" if font_id else row["glyph"]
         if key in report:
             raise SystemExit(f"ERROR: duplicate case {key} in {path}")
         report[key] = row

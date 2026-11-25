@@ -218,6 +218,34 @@ score includes point and segment counts, reference-point proximity, line mix
 and horizontal/vertical handle alignment. Read the individual measures alongside
 the score, particularly for italic outlines.
 
+### Wide OFL corpus
+
+`font_corpus_wide.json` adds eight families to the original three. Its 18
+styles cover handwriting, display and text serifs, upright and slanted sans,
+and a monospace. The manifest includes source URLs, exact Git revisions, and
+the path to each license. Place each checkout under its manifest `repo` name.
+The sources include working UFO masters and built instances, so compare
+individual glyphs against their pinned source outlines.
+
+```sh
+python3 eval-harness/run_font_corpus.py \
+  --manifest eval-harness/font_corpus_wide.json --split all \
+  --binary /path/to/img2bez --out eval-harness/runs/wide-baseline
+```
+
+Use `--renderer` to compare builds of the rasterizer while keeping the tracer
+fixed. The wide split adds A, C, H, g, h, and x as held-out glyphs. Blocksync
+omits S and h because their outlines already appear as s and H.
+
+The horizontal canvas correction was checked on all 286 cases with the same
+tracer executable and default options. The previous canvas clipped the outline
+bounds in 91 cases. All corrected rasters contained visible ink with clear
+space on both horizontal edges. The mean raster IoU rose from 85.38% to 96.25%,
+and the mean structural score rose from .8022 to .8321. There were 94 raster
+IoU gains and 11 losses, alongside 81 structural gains and 11 losses.
+Some working masters contain overlapping contours. Their structural scores
+compare the original paths with the trace of the filled shape.
+
 ### First experiment, 2026-11-25
 
 At tracer revision `3fe83ff`, some clean traces contained fewer straight
@@ -241,3 +269,38 @@ count rose from 447 to 454 and the average handle-alignment score fell from
 .925 to .909. The two held-out structural gains came from Blocksync C and v.
 This experiment covers clean renders at one size. Future tuning against these
 results needs fresh holdout outlines for an independent check.
+
+### Inria Serif Italic ampersand terminal, 2026-11-25
+
+The source has a diagonal from (622, 387) to (603, 471), three font units
+beyond the 619-unit advance at its rightmost point. At 700 px the original
+renderer cut the image at column 454. The contour planner saw a vertical
+edge at the cut and the fitter produced two extra line segments. Widening
+only the canvas of a temporary reference copy reproduced the correction.
+
+The renderer now uses the horizontal ink bounds as well as the advance and
+leaves four pixels of space at each ink edge. With the same tracer and settings,
+the Inria terminal becomes one diagonal. Its maximum horizontal deviation from
+the source side (after aligning the left ink edges) falls from four font units
+to one. The two additional on-curve points elsewhere in the trace mark genuine
+x extrema on the upper hook.
+
+| Inria ampersand, 700 px | Source | Old canvas | Corrected canvas |
+| --- | ---: | ---: | ---: |
+| On-curve points | 21 | 25 | 23 |
+| Straight segments | 5 | 7 | 5 |
+| Cubic segments | 16 | 18 | 18 |
+| Raster overlap | | 95.2% | 97.6% |
+
+In the original 30 cases, 27 traced GLIFs were byte-identical. The other
+changes were Inria R (structure +.009) and B (−.009). At render heights
+240, 420, 700 and 1000 px, the corrected ampersand scored 97.1%, 96.9%,
+97.6% and 97.7% overlap respectively. Point recovery still depends on input
+resolution: at 240 px the trace recovered two of the source's five lines.
+
+A separate planning failure is visible in Recursive Sans Casual A's capital C.
+Its lower-right terminal has a horizontal cap from (525, 134) to (519, 134),
+about 4.2 pixels at this size. It lies well inside the corrected canvas.
+The planner selects a single corner between two curves there. This is a
+candidate for investigating how the planner distinguishes a tiny authored
+flat from a rounded corner.

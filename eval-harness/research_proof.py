@@ -61,11 +61,11 @@ def glyph_pair(folder: Path, name: str) -> str:
 def write_proof(output: Path) -> Path:
     with (output / "results.tsv").open(encoding="utf-8", newline="") as source:
         rows = list(csv.DictReader(source, delimiter="\t"))
-    rows.sort(key=lambda row: (row["glyph"] != "ampersand", row["repo"], row["glyph"]))
+    rows.sort(key=lambda row: (row["glyph"] != "ampersand", row.get("font_id") or row["repo"], row["glyph"]))
     sections = []
     for row in rows:
-        repo, name = row["repo"], row["glyph"]
-        folder = Path(repo) / glyph_log_name(name)
+        font_id, name = row.get("font_id") or row["repo"], row["glyph"]
+        folder = Path(font_id) / glyph_log_name(name)
         title = f'<h2>{escape(name)} <small>{escape(row["family"])}</small></h2>'
         if row["status"] == "ok":
             content = glyph_pair(output / folder, name)

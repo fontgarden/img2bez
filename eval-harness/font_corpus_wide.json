@@ -1,0 +1,171 @@
+{
+  "height": 700,
+  "splits": {
+    "train": ["ampersand", "a", "e", "s", "R", "O", "n"],
+    "holdout": ["S", "B", "v", "A", "C", "H", "g", "h", "x"]
+  },
+  "fonts": [
+    {
+      "family": "Virtua Grotesk Regular",
+      "repo": "virtua-grotesk",
+      "revision": "f7b37c7570eda271b8f616ea81fcd3187c7778b2",
+      "ufo": "sources/VirtuaGrotesk-Regular.ufo",
+      "license": "OFL.txt",
+      "source": "https://github.com/eliheuer/virtua-grotesk"
+    },
+    {
+      "family": "Inria Serif Italic",
+      "repo": "inriafonts",
+      "revision": "95a529cee87d8be884632644d3d37ad28512be28",
+      "ufo": "masters/INRIA-SERIF/InriaSerif-Italic.ufo",
+      "license": "OFL.txt",
+      "source": "https://github.com/BlackFoundryCom/InriaFonts"
+    },
+    {
+      "family": "Blocksync Regular",
+      "repo": "blocksync",
+      "split_overrides": {
+        "holdout": ["C", "B", "v", "A", "H", "g", "x"]
+      },
+      "revision": "687e2e0f046b3fa05f45770160d45908d85c1b8c",
+      "ufo": "sources/Blocksync-Regular.ufo",
+      "license": "OFL.txt",
+      "source": "https://github.com/eliheuer/blocksync"
+    },
+    {
+      "id": "caveat-regular",
+      "family": "Caveat Regular",
+      "repo": "caveat",
+      "revision": "fc2a58c4d2ec864d8a2ab7e434f427b01dbe89e5",
+      "ufo": "sources/Caveat-Regular.ufo",
+      "license": "OFL.txt",
+      "source": "https://github.com/googlefonts/caveat"
+    },
+    {
+      "id": "caveat-bold",
+      "family": "Caveat Bold",
+      "repo": "caveat",
+      "revision": "fc2a58c4d2ec864d8a2ab7e434f427b01dbe89e5",
+      "ufo": "sources/Caveat-Bold.ufo",
+      "license": "OFL.txt",
+      "source": "https://github.com/googlefonts/caveat"
+    },
+    {
+      "id": "fraunces-144pt-black",
+      "family": "Fraunces 144pt Black",
+      "repo": "fraunces",
+      "revision": "7ccdec31c6028118dce3e47fe864e3744460371d",
+      "ufo": "sources/Roman/Fraunces-144ptS000Black.ufo",
+      "license": "OFL.txt",
+      "source": "https://github.com/undercasetype/Fraunces"
+    },
+    {
+      "id": "fraunces-144pt-thin-italic",
+      "family": "Fraunces 144pt Thin Italic",
+      "repo": "fraunces",
+      "revision": "7ccdec31c6028118dce3e47fe864e3744460371d",
+      "ufo": "sources/Italic/FrauncesItalic-144ptS000Thin.ufo",
+      "license": "OFL.txt",
+      "source": "https://github.com/undercasetype/Fraunces"
+    },
+    {
+      "id": "newsreader-16pt-regular",
+      "family": "Newsreader 16pt Regular",
+      "repo": "newsreader",
+      "revision": "cfcb4f7af0e52c25e8df2a2431814c8e5fe2e155",
+      "ufo": "sources/Newsreader16pt-Regular.ufo",
+      "license": "OFL.txt",
+      "source": "https://github.com/productiontype/Newsreader"
+    },
+    {
+      "id": "newsreader-72pt-italic",
+      "family": "Newsreader 72pt Italic",
+      "repo": "newsreader",
+      "revision": "cfcb4f7af0e52c25e8df2a2431814c8e5fe2e155",
+      "ufo": "sources/Newsreader72pt-Italic.ufo",
+      "license": "OFL.txt",
+      "source": "https://github.com/productiontype/Newsreader"
+    },
+    {
+      "id": "recursive-sans-casual-a",
+      "family": "Recursive Sans Casual A",
+      "repo": "recursive",
+      "revision": "6d491202cea5cf6a493ef710cbef2527b9b08939",
+      "ufo": "src/ufo/sans/Recursive Sans-Casual A.ufo",
+      "license": "OFL.txt",
+      "source": "https://github.com/arrowtype/recursive"
+    },
+    {
+      "id": "recursive-mono-linear-b-slanted",
+      "family": "Recursive Mono Linear B Slanted",
+      "repo": "recursive",
+      "revision": "6d491202cea5cf6a493ef710cbef2527b9b08939",
+      "ufo": "src/ufo/mono/Recursive Mono-Linear B Slanted.ufo",
+      "license": "OFL.txt",
+      "source": "https://github.com/arrowtype/recursive"
+    },
+    {
+      "id": "roboto-serif-display-regular",
+      "family": "Roboto Serif Display Regular",
+      "repo": "roboto-serif",
+      "revision": "8346c2b0ecec6bf539be222ea84de5906ef1ade8",
+      "ufo": "sources/Roboto_Serif_Display-Regular.ufo",
+      "license": "OFL.txt",
+      "source": "https://github.com/googlefonts/roboto-serif"
+    },
+    {
+      "id": "source-sans-3-extralight-italic",
+      "family": "Source Sans 3 ExtraLight Italic",
+      "repo": "source-sans",
+      "revision": "272b22b02e097e8eff1372111f88b5ab6063499f",
+      "ufo": "Italic/Poles/pole_0/SourceSans3-ExtraLightItalic.ufo",
+      "license": "LICENSE.md",
+      "source": "https://github.com/adobe-fonts/source-sans"
+    },
+    {
+      "id": "spectral-regular",
+      "family": "Spectral Regular",
+      "repo": "spectral",
+      "revision": "dbc06862d7030eedb1b01b60cdad8f6102f4ddfa",
+      "ufo": "sources/spectral-regular.ufo",
+      "license": "ofl.txt",
+      "source": "https://github.com/productiontype/Spectral"
+    },
+    {
+      "id": "spectral-extrabold-italic",
+      "family": "Spectral ExtraBold Italic",
+      "repo": "spectral",
+      "revision": "dbc06862d7030eedb1b01b60cdad8f6102f4ddfa",
+      "ufo": "sources/spectral-xbold-italic.ufo",
+      "license": "ofl.txt",
+      "source": "https://github.com/productiontype/Spectral"
+    },
+    {
+      "id": "amiri-latin-regular",
+      "family": "Amiri Latin Regular",
+      "repo": "amiri",
+      "revision": "6331fc82b0d20d9439a0792e21a9294ca015a93f",
+      "ufo": "sources/AmiriLatin-Regular.ufo",
+      "license": "OFL.txt",
+      "source": "https://github.com/aliftype/amiri"
+    },
+    {
+      "id": "source-sans-3-regular",
+      "family": "Source Sans 3 Regular",
+      "repo": "source-sans",
+      "revision": "272b22b02e097e8eff1372111f88b5ab6063499f",
+      "ufo": "Upright/Instances/Regular/font.ufo",
+      "license": "LICENSE.md",
+      "source": "https://github.com/adobe-fonts/source-sans"
+    },
+    {
+      "id": "source-sans-3-italic",
+      "family": "Source Sans 3 Italic",
+      "repo": "source-sans",
+      "revision": "272b22b02e097e8eff1372111f88b5ab6063499f",
+      "ufo": "Italic/Instances/It/font.ufo",
+      "license": "LICENSE.md",
+      "source": "https://github.com/adobe-fonts/source-sans"
+    }
+  ]
+}
