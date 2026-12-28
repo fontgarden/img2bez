@@ -26,12 +26,18 @@ pub(crate) fn trace_luma(
     if raw.width() == 0 || raw.height() == 0 {
         return Err(TraceError::NoContours);
     }
-    let (raw, threshold, (upscaled, soft)) = preprocess_luma(raw, config);
+    let (raw, unblurred, threshold, (upscaled, soft)) =
+        preprocess_luma_with_unblurred(raw, config);
     let mut config = config.clone();
     config.corner_smear = upscaled;
     config.soft_source = soft;
-    let mut outline =
-        trace_subpixel_pipeline(raw, threshold, &config, t_start)?;
+    let mut outline = trace_subpixel_pipeline(
+        raw,
+        unblurred.as_ref(),
+        threshold,
+        &config,
+        t_start,
+    )?;
     outline.normalize_starts(config.rtl_start);
     Ok(outline)
 }
@@ -43,6 +49,18 @@ pub(crate) fn preprocess_luma(
     raw: image::GrayImage,
     config: &TraceOptions,
 ) -> (image::GrayImage, u8, (bool, bool)) {
+    let (img, _unblurred, threshold, flags) =
+        preprocess_luma_with_unblurred(raw, config);
+    (img, threshold, flags)
+}
+
+/// [`preprocess_luma`] that also retains the unblurred grayscale image
+/// whenever `pre_blur` ran, so post-fit handle refinement can score against
+/// the crisp source ink edge.
+fn preprocess_luma_with_unblurred(
+    raw: image::GrayImage,
+    config: &TraceOptions,
+) -> (image::GrayImage, Option<image::GrayImage>, u8, (bool, bool)) {
     // Nearest-neighbor upscaled sources quantize the anti-aliasing into
     // uniform blocks; recover the true resolution before tracing.
     let mut raw = raw;
@@ -91,7 +109,7 @@ pub(crate) fn preprocess_luma(
     } else {
         0.0
     };
-    if pre_blur > 0.0 {
+    let unblurred = if pre_blur > 0.0 {
         if config.verbose {
             let how = if config.profile.applies_pre_blur() {
                 "photo"
@@ -100,9 +118,13 @@ pub(crate) fn preprocess_luma(
             };
             eprintln!("  Pre-blur    sigma {pre_blur:.1} ({how})");
         }
+        let crisp = raw.clone();
         raw = image::imageops::blur(&raw, pre_blur as f32);
-    }
-    (raw, threshold, (upscaled_lowres, pre_blur > 0.0))
+        Some(crisp)
+    } else {
+        None
+    };
+    (raw, unblurred, threshold, (upscaled_lowres, pre_blur > 0.0))
 }
 
 /// Resolution-scaled pre-blur sigma (px) for Photo handling: ~1.6% of ink
@@ -264,6 +286,7 @@ fn upscale_if_lowres(img: &image::GrayImage) -> Option<image::GrayImage> {
 
 fn trace_subpixel_pipeline(
     raw: image::GrayImage,
+    unblurred: Option<&image::GrayImage>,
     threshold: u8,
     config: &TraceOptions,
     t_start: Option<Instant>,
@@ -276,7 +299,25 @@ fn trace_subpixel_pipeline(
         config,
         vectorize::oracle::enabled(),
     );
-    finish_trace(curves, dims, config, t_start, drivers)
+    let scale = config.em_height / dims.1 as f64;
+    let mode_raster = (config.mode
+        == crate::model::config::TraceMode::SmoothG2
+        && config.refine_raster)
+        .then(|| {
+            vectorize::refine::RasterTarget::new(
+                unblurred.unwrap_or(&raw),
+                config.invert,
+                1.0 / scale,
+            )
+        });
+    finish_trace_with_raster(
+        curves,
+        dims,
+        config,
+        t_start,
+        drivers,
+        mode_raster.as_ref(),
+    )
 }
 
 fn log_load(dims: (u32, u32), pipeline: &str, config: &TraceOptions) {
@@ -300,7 +341,18 @@ pub(crate) fn finish_trace(
     dims: (u32, u32),
     config: &TraceOptions,
     t_start: Option<Instant>,
+    drivers: Option<Vec<vectorize::driver::PassDriver>>,
+) -> Result<Outline, TraceError> {
+    finish_trace_with_raster(curves, dims, config, t_start, drivers, None)
+}
+
+fn finish_trace_with_raster(
+    curves: Vec<BezPath>,
+    dims: (u32, u32),
+    config: &TraceOptions,
+    t_start: Option<Instant>,
     mut drivers: Option<Vec<vectorize::driver::PassDriver>>,
+    mode_raster: Option<&vectorize::refine::RasterTarget>,
 ) -> Result<Outline, TraceError> {
     let h = dims.1;
     let scale = config.em_height / h as f64;
@@ -368,10 +420,12 @@ pub(crate) fn finish_trace(
         );
     }
 
-    Ok(trace_mode::apply(
+    Ok(trace_mode::apply_with_raster(
         Outline::from_bezpaths(&paths),
         config.mode,
         config.smooth_keep_corner_deg,
+        mode_raster,
+        scale,
     ))
 }
 

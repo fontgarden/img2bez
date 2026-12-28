@@ -174,7 +174,7 @@ fn small_glyph_on_a_large_canvas_keeps_its_resolution() {
 }
 
 #[test]
-fn smooth_g2_preserves_the_periodic_spline_through_cleanup() {
+fn smooth_g2_produces_parsimonious_smooth_curves() {
     use img2bez::{PointKind, TraceMode};
 
     // Long straight edges exercise the cleanup pass that converts
@@ -190,9 +190,19 @@ fn smooth_g2_preserves_the_periodic_spline_through_cleanup() {
         .collect::<Vec<_>>();
     let mut options = TraceOptions::default();
     options.mode = TraceMode::SmoothG2;
-    let outline = trace_gray(96, 96, pixels.clone(), &options).unwrap();
+    let outline = trace_gray(96, 96, pixels, &options).unwrap();
     assert_eq!(outline.contours.len(), 2);
     for contour in &outline.contours {
+        let on_curve = contour
+            .points
+            .iter()
+            .filter(|p| p.kind != PointKind::OffCurve)
+            .count();
+        // Parsimonious structural knots (not hundreds of uniform spline beads).
+        assert!(
+            on_curve <= 16,
+            "expected parsimonious SmoothG2 contour, got {on_curve} on-curve points"
+        );
         for point in &contour.points {
             assert!(
                 point.kind == PointKind::OffCurve
@@ -200,9 +210,4 @@ fn smooth_g2_preserves_the_periodic_spline_through_cleanup() {
             );
         }
     }
-    // Even changes that preserve every point's type (e.g. rounding
-    // handles) can break the spline's curvature continuity.
-    options.faithful = true;
-    let fitted = trace_gray(96, 96, pixels, &options).unwrap();
-    assert_eq!(outline, fitted);
 }

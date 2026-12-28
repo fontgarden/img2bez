@@ -369,10 +369,10 @@ enum Mode {
     Default,
     /// Every on-curve point is a smooth curve point (organic, all-curves).
     Smooth,
-    /// Curvature-continuous (G2) all-curves outline: a periodic C2 spline
-    /// through a dense arc-length resample of the contour. Every point is
-    /// smooth and the trace stays faithful to the source; expect more
-    /// points than `smooth` (thin out afterwards if you need economy).
+    /// Parsimonious curvature-continuous (G2) all-curves outline: keeps the
+    /// structural fitter's minimal H/V-extrema knots, makes every on-curve
+    /// point smooth with no exceptions, refits handles against the unblurred
+    /// raster edge, and balances handles for G2 continuity.
     SmoothG2,
     /// Every segment is a straight line (no off-curve points).
     Line,

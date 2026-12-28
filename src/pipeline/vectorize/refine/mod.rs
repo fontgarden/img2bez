@@ -137,7 +137,7 @@ impl RasterTarget {
     }
 
     /// Bilinear coverage at a y-up point (pixel centers at integer + 0.5).
-    pub(super) fn coverage(&self, x: f64, y_up: f64) -> f64 {
+    pub(crate) fn coverage(&self, x: f64, y_up: f64) -> f64 {
         let u = x - 0.5;
         let v = (self.h as f64 - y_up) - 0.5;
         let x0 = u.floor();
