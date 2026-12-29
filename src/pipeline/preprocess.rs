@@ -426,6 +426,8 @@ fn finish_trace_with_raster(
         config.smooth_keep_corner_deg,
         mode_raster,
         scale,
+        config.grid.max(0) as f64,
+        config.structure_grid.max(0) as f64,
     ))
 }
 

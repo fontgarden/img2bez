@@ -206,7 +206,10 @@ fn smooth_g2_produces_parsimonious_smooth_curves() {
         for point in &contour.points {
             assert!(
                 point.kind == PointKind::OffCurve
-                    || (point.kind == PointKind::Curve && point.smooth)
+                    || (matches!(
+                        point.kind,
+                        PointKind::Curve | PointKind::Line
+                    ) && point.smooth)
             );
         }
     }

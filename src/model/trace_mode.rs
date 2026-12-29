@@ -22,18 +22,21 @@ pub fn apply(
     mode: TraceMode,
     keep_corner_deg: f64,
 ) -> Outline {
-    apply_with_raster(outline, mode, keep_corner_deg, None, 1.0)
+    apply_with_raster(outline, mode, keep_corner_deg, None, 1.0, 0.0, 0.0)
 }
 
 /// Apply the output-shape constraint of `mode` to `outline`, optionally using
-/// the unblurred source raster (at `scale` em-units per pixel) to refit
-/// handles in `SmoothG2` mode while optimizing curvature continuity.
+/// the unblurred source raster (at `scale` em-units per pixel) and dyadic grid
+/// settings to refit handles in `SmoothG2` mode while optimizing curvature
+/// continuity.
 pub(crate) fn apply_with_raster(
     outline: Outline,
     mode: TraceMode,
     keep_corner_deg: f64,
     raster: Option<&RasterTarget>,
     scale: f64,
+    grid: f64,
+    structure_grid: f64,
 ) -> Outline {
     match mode {
         TraceMode::Default => outline,
@@ -48,7 +51,7 @@ pub(crate) fn apply_with_raster(
             contours: outline
                 .contours
                 .iter()
-                .map(|c| smoothify_g2(c, raster, scale))
+                .map(|c| smoothify_g2(c, raster, scale, grid, structure_grid))
                 .collect(),
         },
         TraceMode::LineOnly => Outline {
@@ -57,29 +60,47 @@ pub(crate) fn apply_with_raster(
     }
 }
 
-/// The contour's segments as cubics (lines and quadratics raised).
-fn cubic_segs(c: &Contour) -> Vec<[Point; 4]> {
+/// The contour's segments as cubics (lines and quadratics raised), plus a
+/// flag marking genuine long axis-aligned (H/V) `LineTo` segments that
+/// `SmoothG2` may preserve with smooth curve-to-line joins.
+fn cubic_segs_with_hv_lines(c: &Contour) -> (Vec<[Point; 4]>, Vec<bool>) {
     let bez = Outline {
         contours: vec![c.clone()],
     }
     .to_bezpaths()
     .pop()
     .unwrap_or_default();
-    bez.segments()
-        .map(|seg| {
-            let cb = match seg {
-                PathSeg::Cubic(c) => c,
-                PathSeg::Quad(q) => q.raise(),
-                PathSeg::Line(l) => CubicBez::new(
-                    l.p0,
-                    l.p0.lerp(l.p1, 1.0 / 3.0),
-                    l.p0.lerp(l.p1, 2.0 / 3.0),
-                    l.p1,
-                ),
-            };
-            [cb.p0, cb.p1, cb.p2, cb.p3]
-        })
-        .collect()
+    let mut segs = Vec::new();
+    let mut is_hv_line = Vec::new();
+    for seg in bez.segments() {
+        let (cb, hv_line) = match seg {
+            PathSeg::Cubic(c) => (c, false),
+            PathSeg::Quad(q) => (q.raise(), false),
+            PathSeg::Line(l) => {
+                let d = l.p1 - l.p0;
+                let len = d.hypot();
+                let axis_aligned =
+                    (d.x.abs() < 1e-3 || d.y.abs() < 1e-3) && len >= 18.0;
+                (
+                    CubicBez::new(
+                        l.p0,
+                        l.p0.lerp(l.p1, 1.0 / 3.0),
+                        l.p0.lerp(l.p1, 2.0 / 3.0),
+                        l.p1,
+                    ),
+                    axis_aligned,
+                )
+            }
+        };
+        segs.push([cb.p0, cb.p1, cb.p2, cb.p3]);
+        is_hv_line.push(hv_line);
+    }
+    (segs, is_hv_line)
+}
+
+/// The contour's segments as cubics (lines and quadratics raised).
+fn cubic_segs(c: &Contour) -> Vec<[Point; 4]> {
+    cubic_segs_with_hv_lines(c).0
 }
 
 /// Make on-curve points smooth cubic joins: at each vertex align both
@@ -144,20 +165,66 @@ fn rebuild_smooth_contour(segs: &[[Point; 4]]) -> Contour {
     Contour { points }
 }
 
+/// Rebuild a closed ring as a UFO `Contour` where every on-curve point is
+/// strictly smooth (`smooth: true`), preserving genuine H/V `LineTo` segments
+/// where `is_hv_line[i]` is true.
+fn rebuild_smooth_contour_with_lines(
+    segs: &[[Point; 4]],
+    is_hv_line: &[bool],
+) -> Contour {
+    let n = segs.len();
+    let mut points: Vec<OutlinePoint> = Vec::with_capacity(n * 3);
+    // Point 0 is the endpoint of the closing segment `segs[n - 1]`.
+    let start_kind = if is_hv_line[n - 1] {
+        PointKind::Line
+    } else {
+        PointKind::Curve
+    };
+    points.push(OutlinePoint {
+        x: segs[0][0].x,
+        y: segs[0][0].y,
+        kind: start_kind,
+        smooth: true,
+    });
+    for (i, s) in segs.iter().enumerate() {
+        if !is_hv_line[i] {
+            points.push(off(s[1]));
+            points.push(off(s[2]));
+        }
+        if i < n - 1 {
+            points.push(OutlinePoint {
+                x: s[3].x,
+                y: s[3].y,
+                kind: if is_hv_line[i] {
+                    PointKind::Line
+                } else {
+                    PointKind::Curve
+                },
+                smooth: true,
+            });
+        }
+    }
+    Contour { points }
+}
+
 /// Parsimonious G2-continuous smooth contour fitting:
 /// 1. Replace tiny degenerate decorative eyelets with a clean 4-extremum oval.
 /// 2. At sharp turns (`> 22°`), fillet the corner into two smooth nodes using
 ///    exact de Casteljau subdivision so straight walls stay on-axis and sharp
-///    feet/beaks/counters never get amputated by 45° tangent averaging.
+///    feet/beaks/counters never get amputated by 45° tangent averaging, while
+///    preserving genuine long H/V `LineTo` segments with smooth curve exits.
 /// 3. Clamp every handle inside its Magic Triangle.
-/// 4. Refit handle lengths against the unblurred source raster, then balance
-///    opposite handles for G2 continuity guarded against fixed baseline drift.
+/// 4. Refit handle lengths against the unblurred source raster, balance
+///    opposite handles for G2 continuity guarded against fixed baseline drift,
+///    and optionally snap to the optical-budget dyadic 8/2 grid.
 fn smoothify_g2(
     c: &Contour,
     raster: Option<&RasterTarget>,
     scale: f64,
+    grid: f64,
+    structure_grid: f64,
 ) -> Contour {
-    let raw_segs = cubic_segs(c);
+    let (raw_segs, raw_hv_lines) = cubic_segs_with_hv_lines(c);
     if raw_segs.len() < 2 {
         return c.clone();
     }
@@ -172,16 +239,16 @@ fn smoothify_g2(
     // 1. Fillet sharp turns (> 22°) into two smooth nodes stepped slightly back
     //    along each leg via exact de Casteljau subdivision, preserving wall
     //    tangents and keeping every single on-curve point strictly smooth.
-    let mut segs = fillet_sharp_corners(&raw_segs, raster, scale);
+    let (mut segs, is_hv_line) =
+        fillet_sharp_corners(&raw_segs, &raw_hv_lines, raster, scale);
     let n = segs.len();
     if n < 2 {
         return c.clone();
     }
 
     // Gently align any remaining un-filleted tangent mismatches so every
-    // on-curve vertex is strictly G1-smooth with zero exceptions. Weight by
-    // adjacent chord length so a tiny waist segment (< 10 em) never tilts a
-    // long 250+ em bowl curve into a chord cut.
+    // on-curve vertex is strictly G1-smooth with zero exceptions. When one
+    // side is a preserved H/V LineTo, lock the tangent to the line axis.
     for i in 0..n {
         let prev = (i + n - 1) % n;
         let p = segs[i][0];
@@ -197,6 +264,21 @@ fn smoothify_g2(
         if cos_turn > 0.999_99 {
             continue; // already exact G1 (e.g. from de Casteljau fillet)
         }
+        if is_hv_line[prev] && !is_hv_line[i] {
+            let att_out =
+                ((1.0 + cos_turn.clamp(-1.0, 1.0)) * 0.5).sqrt().max(0.2);
+            segs[i][1] = p + u_in * (lout * att_out);
+            continue;
+        }
+        if is_hv_line[i] && !is_hv_line[prev] {
+            let att_in =
+                ((1.0 + cos_turn.clamp(-1.0, 1.0)) * 0.5).sqrt().max(0.2);
+            segs[prev][2] = p - u_out * (lin * att_in);
+            continue;
+        }
+        if is_hv_line[prev] && is_hv_line[i] {
+            continue;
+        }
         let w_in = (segs[prev][3] - segs[prev][0]).hypot().max(1.0);
         let w_out = (segs[i][3] - segs[i][0]).hypot().max(1.0);
         let t = u_in * w_in + u_out * w_out;
@@ -205,8 +287,6 @@ fn smoothify_g2(
             (Vec2::new(-u_in.y, u_in.x), 0.12)
         } else {
             let dir = t / tl;
-            // Only attenuate handles on the side whose tangent actually rotated
-            // sharply; a long curve that kept its own tangent keeps its length.
             let c_in = u_in.dot(dir).clamp(-1.0, 1.0);
             let c_out = u_out.dot(dir).clamp(-1.0, 1.0);
             let att_in = ((1.0 + c_in) * 0.5).sqrt().max(0.15);
@@ -245,7 +325,7 @@ fn smoothify_g2(
     }
 
     // Compute per-segment Magic Triangle handle-length bounds `[min, max]`.
-    let bounds: Vec<(f64, f64, f64, f64)> = (0..n)
+    let mut bounds: Vec<(f64, f64, f64, f64)> = (0..n)
         .map(|i| magic_triangle_bounds(segs[i][0], t0[i], segs[i][3], t1[i]))
         .collect();
 
@@ -262,10 +342,13 @@ fn smoothify_g2(
     let ink_left = raster.and_then(|rt| contour_ink_is_left(rt, &segs, scale));
 
     // 2. Pass 1: Unblurred-raster handle refit (2 sweeps of 1D golden-section
-    //    per handle, locking tangents and Magic Triangle bounds).
+    //    per handle, locking tangents, Magic Triangle bounds, and H/V lines).
     if let (Some(rt), Some(left)) = (raster, ink_left) {
         for _sweep in 0..2 {
             for i in 0..n {
+                if is_hv_line[i] {
+                    continue;
+                }
                 let (min0, max0, min1, max1) = bounds[i];
                 let p0 = segs[i][0];
                 let p3 = segs[i][3];
@@ -294,6 +377,25 @@ fn smoothify_g2(
         }
     }
 
+    // 2b. Snap on-curve points to the optical-budget dyadic 8/4/2 grid BEFORE
+    //     G2 relaxation so the G2 solver balances handles on the final snapped
+    //     on-curve positions (and straight H/V stems stay strictly on-axis).
+    if grid > 0.0 {
+        snap_smooth_g2_on_curve(
+            &mut segs,
+            &is_hv_line,
+            grid,
+            structure_grid,
+            raster,
+            ink_left,
+            scale,
+        );
+        for i in 0..n {
+            bounds[i] =
+                magic_triangle_bounds(segs[i][0], t0[i], segs[i][3], t1[i]);
+        }
+    }
+
     // Record fixed per-segment baseline raster losses after Pass 1 so later
     // G2 sweeps can never compound drift across iterations.
     let baseline_loss: Vec<f64> =
@@ -314,6 +416,9 @@ fn smoothify_g2(
     for _sweep in 0..joint_sweeps {
         for i in 0..n {
             let prev = (i + n - 1) % n;
+            if is_hv_line[prev] || is_hv_line[i] {
+                continue;
+            }
             let p = segs[i][0];
             let tan = t0[i];
             let d_in = cross2(tan, segs[prev][1] - p);
@@ -364,7 +469,7 @@ fn smoothify_g2(
             let cand_next = [p, p + tan * h_out_new, segs[i][2], segs[i][3]];
             if let (Some(rt), Some(left)) = (raster, ink_left) {
                 let budget =
-                    (baseline_loss[prev] + baseline_loss[i]) * 1.25 + 0.025;
+                    (baseline_loss[prev] + baseline_loss[i]) * 1.35 + 0.030;
                 let new_loss = segment_raster_loss(rt, &cand_prev, scale, left)
                     + segment_raster_loss(rt, &cand_next, scale, left);
                 if new_loss > budget {
@@ -381,6 +486,9 @@ fn smoothify_g2(
     for _sweep in 0..16 {
         for i in 0..n {
             let prev = (i + n - 1) % n;
+            if is_hv_line[prev] || is_hv_line[i] {
+                continue;
+            }
             let p = segs[i][0];
             let tan = t0[i];
             let d_in = cross2(tan, segs[prev][1] - p);
@@ -414,7 +522,7 @@ fn smoothify_g2(
             let cand_next = [p, p + tan * h_out_new, segs[i][2], segs[i][3]];
             if let (Some(rt), Some(left)) = (raster, ink_left) {
                 let budget =
-                    (baseline_loss[prev] + baseline_loss[i]) * 1.25 + 0.020;
+                    (baseline_loss[prev] + baseline_loss[i]) * 1.35 + 0.025;
                 let new_loss = segment_raster_loss(rt, &cand_prev, scale, left)
                     + segment_raster_loss(rt, &cand_next, scale, left);
                 if new_loss > budget {
@@ -426,7 +534,277 @@ fn smoothify_g2(
         }
     }
 
-    rebuild_smooth_contour(&segs)
+    // 5. Snap off-curve handles onto the dyadic grid (preferring 8-grid on H/V
+    //    handles only when it preserves G2 continuity and Magic Triangle
+    //    containment; otherwise snapping cleanly to the 2-unit fine grid).
+    if grid > 0.0 {
+        snap_smooth_g2_handles(
+            &mut segs,
+            &is_hv_line,
+            &bounds,
+            grid,
+            structure_grid,
+        );
+    }
+
+    rebuild_smooth_contour_with_lines(&segs, &is_hv_line)
+}
+
+/// Snap on-curve points to the optical-budget dyadic 8/4/2 grid, carrying
+/// attached handles by the same delta and keeping H/V line axes aligned.
+fn snap_smooth_g2_on_curve(
+    segs: &mut [[Point; 4]],
+    is_hv_line: &[bool],
+    grid: f64,
+    structure_grid: f64,
+    raster: Option<&RasterTarget>,
+    ink_left: Option<bool>,
+    scale: f64,
+) {
+    let n = segs.len();
+    let quant = |v: f64, step: f64| (v / step).round() * step;
+    let pick_coord = |v: f64| -> f64 {
+        if structure_grid > grid {
+            let c8 = quant(v, structure_grid);
+            if (c8 - v).abs() <= structure_grid * 0.42 {
+                return c8;
+            }
+            let half = structure_grid * 0.5;
+            if half > grid {
+                let c4 = quant(v, half);
+                if (c4 - v).abs() <= grid {
+                    return c4;
+                }
+            }
+        }
+        quant(v, grid)
+    };
+
+    // Snap on-curve vertices, carrying their attached handles by the same delta.
+    let mut new_on: Vec<Point> = (0..n)
+        .map(|i| {
+            let p = segs[i][0];
+            Point::new(pick_coord(p.x), pick_coord(p.y))
+        })
+        .collect();
+
+    // Keep preserved H/V line endpoints aligned on their shared axis.
+    for i in 0..n {
+        if !is_hv_line[i] {
+            continue;
+        }
+        let j = (i + 1) % n;
+        let orig_d = segs[i][3] - segs[i][0];
+        if orig_d.x.abs() < 1e-3 {
+            let sx = pick_coord(0.5 * (segs[i][0].x + segs[i][3].x));
+            new_on[i].x = sx;
+            new_on[j].x = sx;
+        } else if orig_d.y.abs() < 1e-3 {
+            let sy = pick_coord(0.5 * (segs[i][0].y + segs[i][3].y));
+            new_on[i].y = sy;
+            new_on[j].y = sy;
+        }
+    }
+
+    // Apply on-curve deltas (checking optical raster budget for coarse 8-snaps;
+    // fall back to `grid` if an 8-snap would noticeably hurt raster fit).
+    for i in 0..n {
+        let prev = (i + n - 1) % n;
+        let old_p = segs[i][0];
+        let mut target = new_on[i];
+        if let (Some(rt), Some(left)) = (raster, ink_left)
+            && !is_hv_line[prev]
+            && !is_hv_line[i]
+        {
+            let d = target - old_p;
+            if d.hypot() > grid {
+                let cand_prev =
+                    [segs[prev][0], segs[prev][1], segs[prev][2] + d, target];
+                let cand_next =
+                    [target, segs[i][1] + d, segs[i][2], segs[i][3]];
+                let old_loss =
+                    segment_raster_loss(rt, &segs[prev], scale, left)
+                        + segment_raster_loss(rt, &segs[i], scale, left);
+                let new_loss = segment_raster_loss(rt, &cand_prev, scale, left)
+                    + segment_raster_loss(rt, &cand_next, scale, left);
+                if new_loss > old_loss * 1.25 + 0.035 {
+                    target =
+                        Point::new(quant(old_p.x, grid), quant(old_p.y, grid));
+                }
+            }
+        }
+        let delta = target - old_p;
+        segs[prev][3] = target;
+        segs[prev][2] += delta;
+        segs[i][0] = target;
+        segs[i][1] += delta;
+    }
+}
+
+/// Relative curvature jump at smooth vertex `i` (`0.0` = exact G2).
+fn vertex_rel_kappa_jump(segs: &[[Point; 4]], i: usize) -> f64 {
+    let n = segs.len();
+    let prev = (i + n - 1) % n;
+    let p = segs[i][0];
+    let din = p - segs[prev][2];
+    let dout = segs[i][1] - p;
+    let (hin, hout) = (din.hypot(), dout.hypot());
+    if hin < 1e-4 || hout < 1e-4 {
+        return 2.0;
+    }
+    let tan = dout / hout;
+    let k_in = (2.0 / 3.0) * cross2(tan, segs[prev][1] - p) / (hin * hin);
+    let k_out = (2.0 / 3.0) * cross2(tan, segs[i][2] - p) / (hout * hout);
+    let denom = k_in.abs().max(k_out.abs());
+    if denom < 1e-7 {
+        0.0
+    } else {
+        (k_in - k_out).abs() / denom
+    }
+}
+
+/// Snap off-curve handles onto the dyadic grid while preserving H/V locks,
+/// Magic Triangle bounds, collinearity, and green G2 continuity (preferring
+/// 8-grid on H/V handles whenever it stays G2-green, otherwise picking the
+/// 2-grid multiple that minimizes curvature jump).
+fn snap_smooth_g2_handles(
+    segs: &mut [[Point; 4]],
+    is_hv_line: &[bool],
+    bounds: &[(f64, f64, f64, f64)],
+    grid: f64,
+    structure_grid: f64,
+) {
+    let n = segs.len();
+    let quant = |v: f64, step: f64| (v / step).round() * step;
+
+    // First snap H/V handles to the best 8-grid or 2-grid coordinate.
+    for i in 0..n {
+        if is_hv_line[i] {
+            segs[i][1] = segs[i][0].lerp(segs[i][3], 1.0 / 3.0);
+            segs[i][2] = segs[i][0].lerp(segs[i][3], 2.0 / 3.0);
+            continue;
+        }
+        let (min0, max0, min1, max1) = bounds[i];
+        for end in 0..2 {
+            let (anchor, h_idx, vtx_idx, min_h, max_h) = if end == 0 {
+                (segs[i][0], 1usize, i, min0, max0)
+            } else {
+                (segs[i][3], 2usize, (i + 1) % n, min1, max1)
+            };
+            let h = segs[i][h_idx];
+            let dv = h - anchor;
+            let is_vert = dv.x.abs() < 1e-2;
+            let is_horiz = dv.y.abs() < 1e-2;
+            if is_vert || is_horiz {
+                let raw = if is_vert { h.y } else { h.x };
+                let a_val = if is_vert { anchor.y } else { anchor.x };
+                let sign = if is_vert { dv.y } else { dv.x };
+                let v2 = quant(raw, grid);
+                let mut cands = [v2, v2 - grid, v2 + grid, v2];
+                let mut n_cands = 3;
+                if structure_grid > grid {
+                    let v8 = quant(raw, structure_grid);
+                    if (v8 - raw).abs() <= 4.0 {
+                        cands[3] = v8;
+                        n_cands = 4;
+                    }
+                }
+                let mut best_pt = if is_vert {
+                    Point::new(anchor.x, v2)
+                } else {
+                    Point::new(v2, anchor.y)
+                };
+                let mut best_score = f64::INFINITY;
+                for &val in &cands[..n_cands] {
+                    let len = (val - a_val).abs();
+                    if (val - a_val) * sign <= 0.0 || len < min_h || len > max_h
+                    {
+                        continue;
+                    }
+                    let pt = if is_vert {
+                        Point::new(anchor.x, val)
+                    } else {
+                        Point::new(val, anchor.y)
+                    };
+                    segs[i][h_idx] = pt;
+                    let jump = vertex_rel_kappa_jump(segs, vtx_idx);
+                    // Prefer 8-grid on near-ties (bonus 0.03) and stay close
+                    // to the continuous optimum.
+                    let on_8 = structure_grid > grid
+                        && (val - quant(val, structure_grid)).abs() < 1e-6;
+                    let dist_pen = 0.005 * (val - raw).abs() / grid;
+                    let score = jump + dist_pen - if on_8 { 0.03 } else { 0.0 };
+                    if score < best_score {
+                        best_score = score;
+                        best_pt = pt;
+                    }
+                }
+                segs[i][h_idx] = best_pt;
+            } else {
+                // Diagonal handle: snap to 2-grid (collinearity refined below).
+                segs[i][h_idx] = Point::new(quant(h.x, grid), quant(h.y, grid));
+            }
+        }
+    }
+
+    // Refine diagonal smooth vertices so opposite handles share a clean
+    // collinear direction on the 2-grid (<= 0.8 deg error).
+    for i in 0..n {
+        let prev = (i + n - 1) % n;
+        if is_hv_line[prev] || is_hv_line[i] {
+            continue;
+        }
+        let p = segs[i][0];
+        let din = p - segs[prev][2];
+        let dout = segs[i][1] - p;
+        if din.x.abs() < 1e-2 || din.y.abs() < 1e-2 {
+            continue; // already H/V
+        }
+        let (lin, lout) = (din.hypot(), dout.hypot());
+        if lin < grid || lout < grid {
+            continue;
+        }
+        // Keep the longer handle's exact grid direction and project the
+        // shorter handle onto the nearest 2-grid point along that ray.
+        let (long_v, short_is_out) = if lin >= lout {
+            (din, true)
+        } else {
+            (dout, false)
+        };
+        let u = long_v / long_v.hypot();
+        let target_len = if short_is_out { lout } else { lin };
+        let ideal = if short_is_out {
+            p + u * target_len
+        } else {
+            p - u * target_len
+        };
+        let bx = quant(ideal.x, grid);
+        let by = quant(ideal.y, grid);
+        let mut best_pt = Point::new(bx, by);
+        let mut best_err = f64::INFINITY;
+        for dx in [-grid, 0.0, grid] {
+            for dy in [-grid, 0.0, grid] {
+                let cand = Point::new(bx + dx, by + dy);
+                let v = if short_is_out { cand - p } else { p - cand };
+                let vl = v.hypot();
+                if vl < grid * 0.5 {
+                    continue;
+                }
+                let cross_sin = (u.x * v.y - u.y * v.x).abs() / vl;
+                let len_err = (vl - target_len).abs() / target_len.max(1.0);
+                let err = cross_sin * 10.0 + len_err * 0.5;
+                if err < best_err {
+                    best_err = err;
+                    best_pt = cand;
+                }
+            }
+        }
+        if short_is_out {
+            segs[i][1] = best_pt;
+        } else {
+            segs[prev][2] = best_pt;
+        }
+    }
 }
 
 fn cross2(a: Vec2, b: Vec2) -> f64 {
@@ -622,11 +1000,13 @@ fn build_fillet_cubic(
 /// Replace sharp turns (`> 22°`) with tight 2-node smooth circular-arc fillets
 /// via de Casteljau subdivision so incoming and outgoing wall tangents stay
 /// exact and feet/beaks/counter corners never get tilted or amputated.
+/// Preserves genuine long H/V `LineTo` segments with smooth tangent exits.
 fn fillet_sharp_corners(
     segs: &[[Point; 4]],
+    raw_hv_lines: &[bool],
     raster: Option<&RasterTarget>,
     scale: f64,
-) -> Vec<[Point; 4]> {
+) -> (Vec<[Point; 4]>, Vec<bool>) {
     let n = segs.len();
     let cos_fillet = 22.0_f64.to_radians().cos();
     let arc_lens: Vec<f64> = segs.iter().map(cubic_arc_len).collect();
@@ -694,6 +1074,7 @@ fn fillet_sharp_corners(
 
     // Interleave trimmed segments with smooth fillet arcs at filleted vertices.
     let mut out: Vec<[Point; 4]> = Vec::with_capacity(n * 2);
+    let mut out_hv_lines: Vec<bool> = Vec::with_capacity(n * 2);
     for i in 0..n {
         if is_filleted[i] {
             let prev = (i + n - 1) % n;
@@ -712,11 +1093,15 @@ fn fillet_sharp_corners(
                     d_b / lb,
                     segs[i][0],
                 ));
+                out_hv_lines.push(false);
             }
         }
-        out.push(trimmed[i]);
+        let seg = trimmed[i];
+        let keep_line = raw_hv_lines[i] && (seg[3] - seg[0]).hypot() >= 16.0;
+        out.push(seg);
+        out_hv_lines.push(keep_line);
     }
-    out
+    (out, out_hv_lines)
 }
 
 /// Magic Triangle handle-length bounds `(min0, max0, min1, max1)` for a cubic
