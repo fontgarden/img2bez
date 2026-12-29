@@ -178,8 +178,10 @@ fn smoothify_g2(
         return c.clone();
     }
 
-    // Gently align any remaining small tangent mismatches (<= 22°) so every
-    // on-curve vertex is strictly G1-smooth with zero exceptions.
+    // Gently align any remaining un-filleted tangent mismatches so every
+    // on-curve vertex is strictly G1-smooth with zero exceptions. Weight by
+    // adjacent chord length so a tiny waist segment (< 10 em) never tilts a
+    // long 250+ em bowl curve into a chord cut.
     for i in 0..n {
         let prev = (i + n - 1) % n;
         let p = segs[i][0];
@@ -195,15 +197,23 @@ fn smoothify_g2(
         if cos_turn > 0.999_99 {
             continue; // already exact G1 (e.g. from de Casteljau fillet)
         }
-        let t = u_in + u_out;
+        let w_in = (segs[prev][3] - segs[prev][0]).hypot().max(1.0);
+        let w_out = (segs[i][3] - segs[i][0]).hypot().max(1.0);
+        let t = u_in * w_in + u_out * w_out;
         let tl = t.hypot();
         let (dir, atten) = if tl < 1e-9 {
             (Vec2::new(-u_in.y, u_in.x), 0.12)
         } else {
-            (
-                t / tl,
-                ((1.0 + cos_turn.clamp(-1.0, 1.0)) * 0.5).sqrt().max(0.15),
-            )
+            let dir = t / tl;
+            // Only attenuate handles on the side whose tangent actually rotated
+            // sharply; a long curve that kept its own tangent keeps its length.
+            let c_in = u_in.dot(dir).clamp(-1.0, 1.0);
+            let c_out = u_out.dot(dir).clamp(-1.0, 1.0);
+            let att_in = ((1.0 + c_in) * 0.5).sqrt().max(0.15);
+            let att_out = ((1.0 + c_out) * 0.5).sqrt().max(0.15);
+            segs[prev][2] = p - dir * (lin * att_in);
+            segs[i][1] = p + dir * (lout * att_out);
+            continue;
         };
         segs[prev][2] = p - dir * (lin * atten);
         segs[i][1] = p + dir * (lout * atten);
