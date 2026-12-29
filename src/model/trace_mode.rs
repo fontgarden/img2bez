@@ -145,26 +145,41 @@ fn rebuild_smooth_contour(segs: &[[Point; 4]]) -> Contour {
 }
 
 /// Parsimonious G2-continuous smooth contour fitting:
-/// 1. Convert EVERY structural on-curve node to a smooth cubic join (G1,
-///    zero exceptions) and clamp every handle inside its Magic Triangle.
-/// 2. If the unblurred source raster is available, refit handle lengths
-///    against the crisp 0.5-ink edge (recovering pre-blur erosion on
-///    shoulders, brackets, and counters) without moving on-curve extrema.
-/// 3. Relax handle lengths via Gauss-Seidel sweeps to match incoming and
-///    outgoing curvature (`kappa_- == kappa_+`) at every non-inflection smooth
-///    join, staying strictly inside Magic Triangle bounds.
+/// 1. Replace tiny degenerate decorative eyelets with a clean 4-extremum oval.
+/// 2. At sharp turns (`> 22°`), fillet the corner into two smooth nodes using
+///    exact de Casteljau subdivision so straight walls stay on-axis and sharp
+///    feet/beaks/counters never get amputated by 45° tangent averaging.
+/// 3. Clamp every handle inside its Magic Triangle.
+/// 4. Refit handle lengths against the unblurred source raster, then balance
+///    opposite handles for G2 continuity guarded against fixed baseline drift.
 fn smoothify_g2(
     c: &Contour,
     raster: Option<&RasterTarget>,
     scale: f64,
 ) -> Contour {
-    let mut segs = cubic_segs(c);
+    let raw_segs = cubic_segs(c);
+    if raw_segs.len() < 2 {
+        return c.clone();
+    }
+
+    // 0. Tiny decorative eyelets (e.g. small <= 75 em-unit holes) often collapse
+    //    into crumpled 2–5 node blobs when traced and smoothed. Fit a clean
+    //    4-extremum smooth oval preserving winding and bounding box.
+    if let Some(oval) = try_clean_tiny_eyelet(&raw_segs) {
+        return oval;
+    }
+
+    // 1. Fillet sharp turns (> 22°) into two smooth nodes stepped slightly back
+    //    along each leg via exact de Casteljau subdivision, preserving wall
+    //    tangents and keeping every single on-curve point strictly smooth.
+    let mut segs = fillet_sharp_corners(&raw_segs, raster, scale);
     let n = segs.len();
     if n < 2 {
         return c.clone();
     }
 
-    // 1. Align EVERY on-curve node to a smooth tangent (no exceptions).
+    // Gently align any remaining small tangent mismatches (<= 22°) so every
+    // on-curve vertex is strictly G1-smooth with zero exceptions.
     for i in 0..n {
         let prev = (i + n - 1) % n;
         let p = segs[i][0];
@@ -177,16 +192,17 @@ fn smoothify_g2(
         let u_in = din / lin;
         let u_out = dout / lout;
         let cos_turn = u_in.dot(u_out);
+        if cos_turn > 0.999_99 {
+            continue; // already exact G1 (e.g. from de Casteljau fillet)
+        }
         let t = u_in + u_out;
         let tl = t.hypot();
         let (dir, atten) = if tl < 1e-9 {
-            // Exact 180-deg reversal: form a tiny smooth rounded cap along the
-            // perpendicular so the node stays strictly smooth without looping.
             (Vec2::new(-u_in.y, u_in.x), 0.12)
         } else {
             (
                 t / tl,
-                ((1.0 + cos_turn.clamp(-1.0, 1.0)) * 0.5).sqrt().max(0.12),
+                ((1.0 + cos_turn.clamp(-1.0, 1.0)) * 0.5).sqrt().max(0.15),
             )
         };
         segs[prev][2] = p - dir * (lin * atten);
@@ -405,6 +421,292 @@ fn smoothify_g2(
 
 fn cross2(a: Vec2, b: Vec2) -> f64 {
     a.x * b.y - a.y * b.x
+}
+
+/// Replace tiny closed eyelet contours (bbox max dimension <= 75 em units)
+/// with a clean 4-extremum smooth ellipse preserving winding direction.
+fn try_clean_tiny_eyelet(segs: &[[Point; 4]]) -> Option<Contour> {
+    let mut min_x = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    let mut poly: Vec<Point> = Vec::with_capacity(segs.len() * 8);
+    for seg in segs {
+        for k in 0..8 {
+            let (p, _) = cubic_eval(seg, k as f64 / 8.0);
+            min_x = min_x.min(p.x);
+            max_x = max_x.max(p.x);
+            min_y = min_y.min(p.y);
+            max_y = max_y.max(p.y);
+            poly.push(p);
+        }
+    }
+    let w = max_x - min_x;
+    let h = max_y - min_y;
+    if w.max(h) > 75.0 || w.min(h) < 1.0 {
+        return None;
+    }
+    // Check circularity/compactness: only replace compact tiny eyelets, not
+    // thin decorative strokes.
+    let mut area2 = 0.0;
+    for i in 0..poly.len() {
+        let a = poly[i];
+        let b = poly[(i + 1) % poly.len()];
+        area2 += a.x * b.y - b.x * a.y;
+    }
+    let area = 0.5 * area2.abs();
+    if area < 0.35 * w * h {
+        return None;
+    }
+    let cx = 0.5 * (min_x + max_x);
+    let cy = 0.5 * (min_y + max_y);
+    let rx = 0.5 * w;
+    let ry = 0.5 * h;
+    const KAPPA: f64 = 0.552_284_749_8;
+    let kx = rx * KAPPA;
+    let ky = ry * KAPPA;
+    let bot = Point::new(cx, min_y);
+    let right = Point::new(max_x, cy);
+    let top = Point::new(cx, max_y);
+    let left = Point::new(min_x, cy);
+    // Preserve winding sign (area2 > 0 is CCW, area2 < 0 is CW).
+    let oval_segs = if area2 >= 0.0 {
+        [
+            [
+                bot,
+                Point::new(cx + kx, min_y),
+                Point::new(max_x, cy - ky),
+                right,
+            ],
+            [
+                right,
+                Point::new(max_x, cy + ky),
+                Point::new(cx + kx, max_y),
+                top,
+            ],
+            [
+                top,
+                Point::new(cx - kx, max_y),
+                Point::new(min_x, cy + ky),
+                left,
+            ],
+            [
+                left,
+                Point::new(min_x, cy - ky),
+                Point::new(cx - kx, min_y),
+                bot,
+            ],
+        ]
+    } else {
+        [
+            [
+                bot,
+                Point::new(cx - kx, min_y),
+                Point::new(min_x, cy - ky),
+                left,
+            ],
+            [
+                left,
+                Point::new(min_x, cy + ky),
+                Point::new(cx - kx, max_y),
+                top,
+            ],
+            [
+                top,
+                Point::new(cx + kx, max_y),
+                Point::new(max_x, cy + ky),
+                right,
+            ],
+            [
+                right,
+                Point::new(max_x, cy - ky),
+                Point::new(cx + kx, min_y),
+                bot,
+            ],
+        ]
+    };
+    Some(rebuild_smooth_contour(&oval_segs))
+}
+
+/// Exact de Casteljau subdivision of cubic `seg` at parameter `t`.
+fn split_cubic(seg: &[Point; 4], t: f64) -> ([Point; 4], [Point; 4]) {
+    let q0 = seg[0].lerp(seg[1], t);
+    let q1 = seg[1].lerp(seg[2], t);
+    let q2 = seg[2].lerp(seg[3], t);
+    let r0 = q0.lerp(q1, t);
+    let r1 = q1.lerp(q2, t);
+    let s = r0.lerp(r1, t);
+    ([seg[0], q0, r0, s], [s, r1, q2, seg[3]])
+}
+
+/// Extract sub-cubic over parameter interval `[t0, t1]` (`0 <= t0 < t1 <= 1`).
+fn sub_cubic(seg: &[Point; 4], t0: f64, t1: f64) -> [Point; 4] {
+    let mut cur = *seg;
+    let mut end_u = t1;
+    if t0 > 1e-6 {
+        let (_, right) = split_cubic(&cur, t0);
+        cur = right;
+        end_u = ((t1 - t0) / (1.0 - t0)).clamp(1e-4, 1.0);
+    }
+    if end_u < 1.0 - 1e-6 {
+        let (left, _) = split_cubic(&cur, end_u);
+        cur = left;
+    }
+    cur
+}
+
+/// Estimate arc length of a cubic segment via 8-step chord sum.
+fn cubic_arc_len(seg: &[Point; 4]) -> f64 {
+    let mut prev = seg[0];
+    let mut sum = 0.0;
+    for k in 1..=8 {
+        let (p, _) = cubic_eval(seg, k as f64 / 8.0);
+        sum += (p - prev).hypot();
+        prev = p;
+    }
+    sum
+}
+
+/// Build the smooth circular-arc fillet cubic connecting `p_a` (leaving along
+/// unit `u_a`) to `p_b` (arriving along unit `u_b`) around original corner `p`.
+fn build_fillet_cubic(
+    p_a: Point,
+    u_a: Vec2,
+    p_b: Point,
+    u_b: Vec2,
+    corner: Point,
+) -> [Point; 4] {
+    let chord = (p_b - p_a).hypot().max(1e-6);
+    let cos_turn = u_a.dot(u_b).clamp(-1.0, 1.0);
+    let half_cos = ((1.0 + cos_turn) * 0.5).sqrt();
+    // Exact circular-arc Bezier handle fraction of tangent-to-apex distance:
+    // 4/3 * cos(theta/2) / (1 + cos(theta/2)) == 0.5523 at 90 degrees.
+    let arc_k = (4.0 / 3.0) * half_cos / (1.0 + half_cos).max(1e-6);
+
+    let r = p_b - p_a;
+    let det = cross2(u_a, u_b);
+    let s_apx = (corner - p_a).dot(u_a).max(chord * 0.25);
+    let u_apx = (p_b - corner).dot(u_b).max(chord * 0.25);
+    let (s, u) = if det.abs() > 1e-6 {
+        let s_ray = cross2(r, u_b) / det;
+        let u_ray = cross2(u_a, r) / det;
+        if s_ray > 0.0
+            && u_ray > 0.0
+            && s_ray < chord * 2.5
+            && u_ray < chord * 2.5
+        {
+            (s_ray, u_ray)
+        } else {
+            (s_apx, u_apx)
+        }
+    } else {
+        (s_apx, u_apx)
+    };
+    let h_a = (s * arc_k)
+        .clamp(chord * 0.14, (s * 0.88).min(chord * 0.72).max(chord * 0.14));
+    let h_b = (u * arc_k)
+        .clamp(chord * 0.14, (u * 0.88).min(chord * 0.72).max(chord * 0.14));
+    [p_a, p_a + u_a * h_a, p_b - u_b * h_b, p_b]
+}
+
+/// Replace sharp turns (`> 22°`) with tight 2-node smooth circular-arc fillets
+/// via de Casteljau subdivision so incoming and outgoing wall tangents stay
+/// exact and feet/beaks/counter corners never get tilted or amputated.
+fn fillet_sharp_corners(
+    segs: &[[Point; 4]],
+    raster: Option<&RasterTarget>,
+    scale: f64,
+) -> Vec<[Point; 4]> {
+    let n = segs.len();
+    let cos_fillet = 22.0_f64.to_radians().cos();
+    let arc_lens: Vec<f64> = segs.iter().map(cubic_arc_len).collect();
+    let ink_left = raster.and_then(|rt| contour_ink_is_left(rt, segs, scale));
+
+    // Decide per-vertex fillet setback fraction along incoming & outgoing legs.
+    let mut t_end = vec![0.0_f64; n]; // trim from end of seg[prev]
+    let mut t_start = vec![0.0_f64; n]; // trim from start of seg[i]
+    let mut is_filleted = vec![false; n];
+
+    for i in 0..n {
+        let prev = (i + n - 1) % n;
+        let p = segs[i][0];
+        let din = p - segs[prev][2];
+        let dout = segs[i][1] - p;
+        let (lin, lout) = (din.hypot(), dout.hypot());
+        if lin < 1e-6 || lout < 1e-6 {
+            continue;
+        }
+        let u_in = din / lin;
+        let u_out = dout / lout;
+        let cos_turn = u_in.dot(u_out).clamp(-1.0, 1.0);
+        if cos_turn >= cos_fillet {
+            continue; // already gentle/smooth
+        }
+        let len_prev = arc_lens[prev];
+        let len_next = arc_lens[i];
+        if len_prev.min(len_next) < 10.0 {
+            continue; // avoid bunching on already-tiny segments
+        }
+
+        // Choose the fillet setback distance (em units) that best fits the
+        // unblurred raster edge; default to a crisp 12 em-unit fillet so
+        // nodes never bunch into microscopic pairs.
+        let mut best_r = 12.0_f64;
+        if let (Some(rt), Some(left)) = (raster, ink_left) {
+            let mut best_loss = f64::INFINITY;
+            for &cand_r in &[10.0_f64, 15.0, 22.0] {
+                let ta = (cand_r / len_prev).clamp(0.03, 0.28);
+                let tb = (cand_r / len_next).clamp(0.03, 0.28);
+                let (p_a, d_a) = cubic_eval(&segs[prev], 1.0 - ta);
+                let (p_b, d_b) = cubic_eval(&segs[i], tb);
+                let (la, lb) = (d_a.hypot(), d_b.hypot());
+                if la < 1e-6 || lb < 1e-6 {
+                    continue;
+                }
+                let fillet =
+                    build_fillet_cubic(p_a, d_a / la, p_b, d_b / lb, p);
+                let loss = segment_raster_loss(rt, &fillet, scale, left);
+                if loss < best_loss {
+                    best_loss = loss;
+                    best_r = cand_r;
+                }
+            }
+        }
+        t_end[prev] = (best_r / len_prev).clamp(0.03, 0.28);
+        t_start[i] = (best_r / len_next).clamp(0.03, 0.28);
+        is_filleted[i] = true;
+    }
+
+    // Build trimmed original segments first.
+    let trimmed: Vec<[Point; 4]> = (0..n)
+        .map(|i| sub_cubic(&segs[i], t_start[i], 1.0 - t_end[i]))
+        .collect();
+
+    // Interleave trimmed segments with smooth fillet arcs at filleted vertices.
+    let mut out: Vec<[Point; 4]> = Vec::with_capacity(n * 2);
+    for i in 0..n {
+        if is_filleted[i] {
+            let prev = (i + n - 1) % n;
+            let s_prev = &trimmed[prev];
+            let s_next = &trimmed[i];
+            let p_a = s_prev[3];
+            let p_b = s_next[0];
+            let d_a = p_a - s_prev[2];
+            let d_b = s_next[1] - p_b;
+            let (la, lb) = (d_a.hypot(), d_b.hypot());
+            if la > 1e-6 && lb > 1e-6 && (p_b - p_a).hypot() > 1.0 {
+                out.push(build_fillet_cubic(
+                    p_a,
+                    d_a / la,
+                    p_b,
+                    d_b / lb,
+                    segs[i][0],
+                ));
+            }
+        }
+        out.push(trimmed[i]);
+    }
+    out
 }
 
 /// Magic Triangle handle-length bounds `(min0, max0, min1, max1)` for a cubic
